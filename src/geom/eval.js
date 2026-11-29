@@ -81,9 +81,12 @@ function bsplineSurface(s,u,v){
   // distance of tens of parameter units keeps a foot far out in the extension from settling to
   // 1e-14 m, and the foot finder then fell back to the clamped foot (EXP-103).
   // Past a corner the surface is extended in v and that extension in u: S + Su a + Sv b + Suv a b.
-  // Parasolid's own spine chart points there lie on it to 1e-16 m, and were up to 6.1e-6 m off the
-  // corner without the a b term (f666f342, EXP-123). It also keeps a u a rounding error past its end
-  // from changing the tangents: 0739c559's edge 6075, at u = -2.7e-17, was 1.6e-4 m off (EXP-122).
+  // Without the a b term the corner patch folds back near an edge's extension, and a foot past that
+  // edge could land on the fold (f666f342's spine chart points 5 and 6, 7.1e-8 and 6.1e-6 m off; 62
+  // of 227 spine points 2.5e-4 m off). Whether Parasolid extends a corner this way isn't known: no
+  // chart point in f666f342 lies past a corner (EXP-123, corrected by EXP-126's blind check). It
+  // also keeps a u a rounding error past its end from changing the tangents: 0739c559's edge 6075,
+  // at u = -2.7e-17, was 1.6e-4 m off (EXP-122).
   let p=add(e.p,add(mul(e.du,a),mul(e.dv,b))),du=e.du,dv=e.dv;
   if(a||b){const m=bsplineMixed(s,uc,vc);if(b)du=add(du,mul(m,b));if(a)dv=add(dv,mul(m,a));if(a&&b)p=add(p,mul(m,a*b));}
   return {p,du,dv};
