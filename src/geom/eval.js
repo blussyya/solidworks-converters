@@ -80,10 +80,13 @@ function bsplineSurface(s,u,v){
   // mixed derivative at the edge: a differenced one carries ~1e-11 relative noise, which times a
   // distance of tens of parameter units keeps a foot far out in the extension from settling to
   // 1e-14 m, and the foot finder then fell back to the clamped foot (EXP-103).
-  let du=e.du,dv=e.dv;
-  if(b&&!a)du=add(e.du,mul(bsplineMixed(s,uc,vc),b));
-  if(a&&!b)dv=add(e.dv,mul(bsplineMixed(s,uc,vc),a));
-  return {p:add(e.p,add(mul(e.du,a),mul(e.dv,b))),du,dv};
+  // Past a corner the surface is extended in v and that extension in u: S + Su a + Sv b + Suv a b.
+  // Parasolid's own spine chart points there lie on it to 1e-16 m, and were up to 6.1e-6 m off the
+  // corner without the a b term (f666f342, EXP-123). It also keeps a u a rounding error past its end
+  // from changing the tangents: 0739c559's edge 6075, at u = -2.7e-17, was 1.6e-4 m off (EXP-122).
+  let p=add(e.p,add(mul(e.du,a),mul(e.dv,b))),du=e.du,dv=e.dv;
+  if(a||b){const m=bsplineMixed(s,uc,vc);if(b)du=add(du,mul(m,b));if(a)dv=add(dv,mul(m,a));if(a&&b)p=add(p,mul(m,a*b));}
+  return {p,du,dv};
 }
 /* d²S/du dv inside the knot range (at its edge: the limit from inside). Rational surfaces by the
  * quotient rule on S = P / W. */
@@ -213,6 +216,8 @@ function surfaceEval(s,u,v){
 /* Rodrigues rotation of q about unit axis a by angle t. */
 function rotate(q,a,t){const c=Math.cos(t),s=Math.sin(t);return add(add(mul(q,c),mul(cross(a,q),s)),mul(a,dot(a,q)*(1-c)));}
 function surfaceNormal(s,u,v){const e=surfaceEval(s,u,v);return unit(cross(e.du,e.dv));}
+/* How far p - e.p is from the normal: its largest component along a unit tangent, in metres. */
+function lateral(w,e){const a=norm(e.du),b=norm(e.dv);return Math.max(a?Math.abs(dot(w,e.du))/a:0,b?Math.abs(dot(w,e.dv))/b:0);}
 /* Parameters of the point on s nearest p. Closed form on the analytic surfaces (u in (-π, π]);
  * otherwise sampling followed by Gauss-Newton. `near` optionally seeds the search. */
 function surfaceInverse(s,p,near){
@@ -232,6 +237,14 @@ function surfaceInverse(s,p,near){
     case 'bspline':{let r=near?bsplineNewton(s,p,near.u,near.v):null;if(!r){const x=bsplineProject(s,p);r={u:x.u,v:x.v};}
       const [[u0,u1],[v0,v1]]=surfaceRange(s);
       if((!wrapsU(s)&&(r.u<=u0||r.u>=u1))||(!wrapsV(s)&&(r.v<=v0||r.v>=v1)))return bsplineNewton(s,p,r.u,r.v,true)||r;
+      // A plain foot can also stop inside the range short of a foot: next to an edge, where its
+      // Gauss-Newton steps overshoot past it and are clamped (f666f342 edge 1371's contacts, up to
+      // 1.9 degrees from tangent and 2.2e-7 m off the radius; the fit then split until it gave up at
+      // 1.57e-3 m, EXP-126). Such a point is followed on as above, and the result kept only if it is
+      // a foot and nearer.
+      const e=bsplineSurface(s,r.u,r.v),w=sub(p,e.p);
+      if(lateral(w,e)>1e-9){const q=bsplineNewton(s,p,r.u,r.v,true);if(q){const f=bsplineSurface(s,q.u,q.v),wq=sub(p,f.p);
+        if(lateral(wq,f)<=1e-9&&norm(wq)<norm(w))return q;}}
       return r;}
     // the nearest point on an offset and on its basis lie on one normal line: same (u, v)
     case 'offset':{
@@ -313,16 +326,53 @@ function bsplineProject(s,p,guess){
 function bsplineProject1(s,p,u,v){
   const nu=s.ctrl.length,nv=s.ctrl[0].length;
   const [u0,u1]=[s.ku[s.du],s.ku[nu]],[v0,v1]=[s.kv[s.dv],s.kv[nv]];
+  let e=bsplineSurface(s,u,v);
   for(let it=0;it<60;it++){ // Gauss–Newton on the tangent plane
     // lightly damped so a direction the surface doesn't depend on stays put: at a degenerate
     // edge (a blend's tip, where the two contacts meet) every (u,v) on it is as good a fit and
     // an undamped step slides along it
-    const e=bsplineSurface(s,u,v),r=sub(p,e.p),lam=1e-12*(dot(e.du,e.du)+dot(e.dv,e.dv)),a=dot(e.du,e.du)+lam,b=dot(e.du,e.dv),c=dot(e.dv,e.dv)+lam,det=a*c-b*b;if(!det)break;
+    const r=sub(p,e.p),lam=1e-12*(dot(e.du,e.du)+dot(e.dv,e.dv)),a=dot(e.du,e.du)+lam,b=dot(e.du,e.dv),c=dot(e.dv,e.dv)+lam,det=a*c-b*b;if(!det)break;
     const x=dot(r,e.du),y=dot(r,e.dv),du=(c*x-b*y)/det,dv=(a*y-b*x)/det;
-    const nu2=keepIn(u0,u1,u+du,wrapsU(s)),nv2=keepIn(v0,v1,v+dv,wrapsV(s));
-    if(Math.abs(du)<1e-16&&Math.abs(dv)<1e-16){u=nu2;v=nv2;break;}u=nu2;v=nv2;}
-  const e=bsplineSurface(s,u,v),n=unit(cross(e.du,e.dv)),r=sub(p,e.p),d=norm(r);
+    let nu2=keepIn(u0,u1,u+du,wrapsU(s)),nv2=keepIn(v0,v1,v+dv,wrapsV(s));
+    // settled: the parameter step, or the point's move on the unclamped step under 1e-14 m, as in
+    // bsplineNewton (without it the step jitters by rounding and every call ran all 60 steps)
+    if((Math.abs(du)<1e-16&&Math.abs(dv)<1e-16)||norm(add(mul(e.du,du),mul(e.dv,dv)))<1e-14){u=nu2;v=nv2;e=bsplineSurface(s,u,v);break;}
+    let e2=bsplineSurface(s,nu2,nv2);
+    // only a step inside the range: a clamped step isn't a Gauss-Newton step (see awayStep)
+    const inside=(wrapsU(s)||nu2===u+du)&&(wrapsV(s)||nv2===v+dv);
+    if(inside&&dist(p,e2.p)>norm(r)+1e-14){const q=awayStep(s,p,u,v,r,x,y,a,b,c,du,dv);nu2=q.u;nv2=q.v;e2=q.e;}
+    u=nu2;v=nv2;e=e2;}
+  const n=unit(cross(e.du,e.dv)),r=sub(p,e.p),d=norm(r);
   return {u,v,d,signed:d===0?0:Math.sign(dot(r,n))*d,n};
+}
+/* A Gauss-Newton foot step that moved away from p. Gauss-Newton leaves out the curvature term, and
+ * where p is further off a surface than its radius of curvature, on the convex side, each step
+ * overshoots by about distance/radius and the foot diverges to the parameter edge. On f666f342 a
+ * 2 mm blend rolls over supports that curve at 0.5 mm: its contact feet ended 0.3 mm off, and two
+ * blend faces fitted to 1.03e-4 m (EXP-123). Instead: a Newton step with the curvature term
+ * (second derivatives differenced from the exact first ones, as for an offset's foot), if its
+ * Hessian is positive and it gets nearer; otherwise the minimum of the parabola along the
+ * Gauss-Newton step. Steps that get nearer are left alone, so feet that converged before don't
+ * change. Only a step that stays inside the knot range counts, and only by more than 1e-14 m.
+ * A point past the range (a spine running on along a support's extension) has no foot inside it:
+ * the clamped steps that follow are not Gauss-Newton steps and often end further away, and
+ * surfaceInverse then follows the extension on with its own Newton. Below 1e-14 m the increase is
+ * rounding at a settled foot, or a slide along a direction the distance doesn't depend on. Taken in
+ * those cases, the away step made f666f342's blend face fits up to 3.5 times slower (EXP-123). A foot
+ * next to an edge that clamped steps leave short of a foot is followed on by surfaceInverse too
+ * (EXP-126). */
+function awayStep(s,p,u,v,r,x,y,a,b,c,du,dv){
+  const nu=s.ctrl.length,nv=s.ctrl[0].length,u0=s.ku[s.du],u1=s.ku[nu],v0=s.kv[s.dv],v1=s.kv[nv],hu=1e-6*(u1-u0),hv=1e-6*(v1-v0);
+  const U1=bsplineSurface(s,u+hu,v),U0=bsplineSurface(s,u-hu,v),V1=bsplineSurface(s,u,v+hv),V0=bsplineSurface(s,u,v-hv);
+  const ruu=dot(r,sub(U1.du,U0.du))/(2*hu),rvv=dot(r,sub(V1.dv,V0.dv))/(2*hv),ruv=(dot(r,sub(U1.dv,U0.dv))/(2*hu)+dot(r,sub(V1.du,V0.du))/(2*hv))/2;
+  const A=a-ruu,B=b-ruv,C=c-rvv,D=A*C-B*B,f0=dot(r,r);
+  if(A>0&&D>0){const su=(C*x-B*y)/D,sv=(A*y-B*x)/D,n=keepIn(u0,u1,u+su,wrapsU(s)),m=keepIn(v0,v1,v+sv,wrapsV(s)),e=bsplineSurface(s,n,m),q=sub(p,e.p);
+    if(dot(q,q)<f0)return {u:n,v:m,e};}
+  // the step as taken: clamped where the range doesn't wrap
+  const tu=wrapsU(s)?du:Math.min(u1,Math.max(u0,u+du))-u,tv=wrapsV(s)?dv:Math.min(v1,Math.max(v0,v+dv))-v;
+  const e1=bsplineSurface(s,keepIn(u0,u1,u+tu,wrapsU(s)),keepIn(v0,v1,v+tv,wrapsV(s))),q1=sub(p,e1.p),f1=dot(q1,q1),g=-2*(x*tu+y*tv),h=f1-f0-g;
+  const al=Math.min(1,Math.max(0.01,h>0?-g/(2*h):0.5)),n=keepIn(u0,u1,u+al*tu,wrapsU(s)),m=keepIn(v0,v1,v+al*tv,wrapsV(s));
+  return {u:n,v:m,e:bsplineSurface(s,n,m)};
 }
 /* Gauss-Newton from (u, v); null when it does not settle. */
 function bsplineNewton(s,p,u,v,free){
@@ -335,8 +385,9 @@ function bsplineNewton(s,p,u,v,free){
   // coils a fraction of a millimetre apart, the curvature step and the looser stop below both let the
   // foot settle on the wrong coil (curve error 8.9e-9 m became 2.2e-3 m).
   const hu=1e-6*(u1-u0),hv=1e-6*(v1-v0);
+  let e=bsplineSurface(s,u,v);
   for(let it=0;it<30;it++){
-    const e=bsplineSurface(s,u,v),r=sub(p,e.p);let a=dot(e.du,e.du),b=dot(e.du,e.dv),c=dot(e.dv,e.dv);
+    const r=sub(p,e.p);let a=dot(e.du,e.du),b=dot(e.du,e.dv),c=dot(e.dv,e.dv);
     if(free){
       const U1=bsplineSurface(s,u+hu,v),U0=bsplineSurface(s,u-hu,v),V1=bsplineSurface(s,u,v+hv),V0=bsplineSurface(s,u,v-hv);
       const ruu=dot(r,sub(U1.du,U0.du))/(2*hu),rvv=dot(r,sub(V1.dv,V0.dv))/(2*hv),ruv=(dot(r,sub(U1.dv,U0.dv))/(2*hu)+dot(r,sub(V1.du,V0.du))/(2*hv))/2;
@@ -353,7 +404,10 @@ function bsplineNewton(s,p,u,v,free){
     // grid search (EXP-119). The clamped step can't be used: at a knot edge it is zero while the
     // foot is still moving, which put 5f8e9db3's feet on the wrong coil.
     if(norm(add(mul(e.du,su),mul(e.dv,sv)))<1e-14)return {u:nu2,v:nv2};
-    u=nu2;v=nv2;
+    let e2=bsplineSurface(s,nu2,nv2);
+    // a plain step that moved away (see awayStep)
+    if(!free&&(wrapsU(s)||nu2===u+su)&&(wrapsV(s)||nv2===v+sv)&&dist(p,e2.p)>norm(r)+1e-14){const q=awayStep(s,p,u,v,r,x,y,a,b,c,su,sv);e2=q.e;u=q.u;v=q.v;}else{u=nu2;v=nv2;}
+    e=e2;
   }
   // at a knot-range edge the curvature jumps (polynomial inside, flat extension outside) and the
   // differenced second derivatives straddle it, so Newton can rock across the edge: finish there
