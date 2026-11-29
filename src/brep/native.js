@@ -130,8 +130,10 @@ function build(parsed){
     const pcurves=[];
     for(const fin of [f,o])if(fin.values.curve&&fin.values.loop){
       const cn=node(fin.values.curve),k=node(fin.values.loop).values.face;
-      // the fin's curve runs along the fin when its sense is '+'; the fin runs along the edge when its sense is '+'
-      pcurves.push({face:faceId(k),curve:curve(fin.values.curve),sameSense:sgn(cn.values.sense)*sgn(fin.values.sense)>0});
+      // the fin's curve runs along the fin when its sense is '+', and a '-' trimmed basis turns it round, as for
+      // the edge's curve below; the fin runs along the edge when its sense is '+' (EXP-124)
+      const fc=curve(fin.values.curve);
+      pcurves.push({face:faceId(k),curve:fc,sameSense:sgn(cn.values.sense)*(fc.basisSense||1)*sgn(fin.values.sense)>0});
     }
     let cn=e.values.curve?node(e.values.curve):null,c,same;
     // a trimmed curve runs the way its basis does, so a '-' basis turns it round (1 of 80 in the corpus)
