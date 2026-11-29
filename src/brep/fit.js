@@ -340,8 +340,10 @@ function intersectionEdge(e,c,p0,p1,tol){
  * the blend section the edge runs on). There the curve ends on the curve and the vertex keeps its
  * tolerance, as for intersection and contact edges. A vertex further off than that stays pinned:
  * the curve or the vertex is wrong (Parasolid's own u on a fitted blend can put a curve centimetres
- * off; f0b9a118's edge 152 has a vertex 4.5e-4 m off with a 1e-6 m tolerance), and fitPoints
- * counts the gap in the error, which says so (EXP-103). tols: per end, in the order of ends. */
+ * off), and fitPoints counts the gap in the error, which says so (EXP-103). It also shows a wrong
+ * end parameter: f0b9a118's edge 152 looked 4.5e-4 m off with a 1e-6 m tolerance, but its vertex
+ * is on the curve and the end projection had settled a coil early (EXP-122). tols: per end, in the
+ * order of ends. */
 function endsFor(fn,s0,s1,ends,tol,tols){
   if(!ends)return null;const out=ends.slice();
   [s0,s1].forEach((x,i)=>{const q=fn(x),g=dist(q,ends[i]);if(g>tol&&g<=((tols&&tols[i])||0))out[i]=q;});
@@ -395,7 +397,16 @@ function contactEdge(e,c,p0,p1,tol){
 /* SP_CURVE: the surface's image of its 2D B-spline. On a plane the image is itself a B-spline. */
 function spcurveEdge(e,c,p0,p1,tol,vtol){
   const S=c.surface;
-  let ta=p0?G.curveProject(c,p0).t:G.curveRange(c)[0],tb=p1?G.curveProject(c,p1).t:G.curveRange(c)[1];
+  // The file's trim (parm_1, parm_2, on the edge's curve or a fin over the same 2D curve) seeds each
+  // end's projection, the trim end nearer a vertex for that vertex. The trim alone isn't used: on
+  // 170 of 2,127 trimmed SP_CURVE edges in the online sample its ends are further from the vertices
+  // than the projection's, though within tolerance (EXP-122).
+  let s0,s1;const trim=[e.curve,...(e.pcurves||[]).map(pc=>pc.curve)].find(k=>k&&k.type==='trimmed'&&k.basis.c2===c.c2);
+  if(trim&&p0&&p1){const a=G.curvePoint(c,trim.t0),b=G.curvePoint(c,trim.t1);
+    if(dist(a,p0)+dist(b,p1)<=dist(a,p1)+dist(b,p0)){s0=trim.t0;s1=trim.t1;}else{s0=trim.t1;s1=trim.t0;}}
+  // a seeded foot within the end's tolerance (the bar, the edge's, the vertex's) is kept
+  const keep=i=>Math.max(tol,e.tolerance||0,(vtol&&vtol[i])||0);
+  let ta=p0?G.curveProject(c,p0,s0,keep(0)).t:G.curveRange(c)[0],tb=p1?G.curveProject(c,p1,s1,keep(1)).t:G.curveRange(c)[1];
   // a projection at a degenerate tip (a blend's u=0 station, where the v parameter is free until
   // the Newton settles) can return the same parameter for both end vertices; the 2D curve's own
   // range, oriented by which 3D end is nearer, is then the only usable one

@@ -145,24 +145,34 @@ function curveRange(c){
   }
 }
 /* Parameter of the point on curve c closest to p, and the distance. For periodic curves the
- * parameter is in [0, 2π). Bounded curves are searched over their own range. */
-function curveProject(c,p){
-  if(c.type==='trimmed'){const r=curveProject(c.basis,p);return r;}
+ * parameter is in [0, 2π). Bounded curves are searched over their own range. `seed`, a parameter
+ * near the answer (a trim's stored one), optionally starts a second Newton; its foot is kept over a
+ * nearer one when it is within `keep` of p. */
+function curveProject(c,p,seed,keep){
+  if(c.type==='trimmed'){const r=curveProject(c.basis,p,seed,keep);return r;}
   if(c.type==='line'){const t=dot(sub(p,c.p),c.d);return {t,d:dist(p,curvePoint(c,t))};}
   if(c.type==='circle'){const {x,y}=frame(c.n,c.x),q=sub(p,c.c);let t=Math.atan2(dot(q,y),dot(q,x));if(t<0)t+=TAU;return {t,d:dist(p,curvePoint(c,t))};}
   // ellipse, B-spline and curves on surfaces: dense sampling, then Newton on (C(t)-p)·C'(t) = 0
   const [a,b]=curveRange(c),N=c.type==='bspline'?Math.max(64,c.ctrl.length*16):c.type==='spcurve'?Math.max(64,c.c2.ctrl.length*16):256;
   let best={t:a,d:Infinity};
   for(let i=0;i<=N;i++){const t=a+(b-a)*i/N,d=dist(p,curvePoint(c,t));if(d<best.d)best={t,d};}
-  let t=best.t;
-  for(let it=0;it<50;it++){
-    const h=(b-a)*1e-7,C=curvePoint(c,t),D=curveTangent(c,t),D2=mul(sub(curveTangent(c,Math.min(b,t+h)),curveTangent(c,Math.max(a,t-h))),1/(Math.min(b,t+h)-Math.max(a,t-h)));
-    const f=dot(sub(C,p),D),fp=dot(D,D)+dot(sub(C,p),D2);if(!fp)break;
-    let nt=t-f/fp;if(c.type==='ellipse'){nt=((nt%TAU)+TAU)%TAU;}else nt=Math.min(b,Math.max(a,nt));
-    if(Math.abs(nt-t)<1e-15*(1+Math.abs(t))){t=nt;break;}t=nt;
-  }
-  const d=dist(p,curvePoint(c,t));
-  return d<=best.d?{t,d}:best;
+  const newton=t=>{
+    for(let it=0;it<50;it++){
+      const h=(b-a)*1e-7,C=curvePoint(c,t),D=curveTangent(c,t),D2=mul(sub(curveTangent(c,Math.min(b,t+h)),curveTangent(c,Math.max(a,t-h))),1/(Math.min(b,t+h)-Math.max(a,t-h)));
+      const f=dot(sub(C,p),D),fp=dot(D,D)+dot(sub(C,p),D2);if(!fp)break;
+      let nt=t-f/fp;if(c.type==='ellipse'){nt=((nt%TAU)+TAU)%TAU;}else nt=Math.min(b,Math.max(a,nt));
+      if(Math.abs(nt-t)<1e-15*(1+Math.abs(t))){t=nt;break;}t=nt;
+    }
+    return {t,d:dist(p,curvePoint(c,t))};
+  };
+  let r=newton(best.t);if(best.d<r.d)r=best;
+  // On a curve that comes back near p, the nearest sample can be on the wrong turn: f0b9a118's
+  // thread edge 152 has 4.5 samples per coil, and Newton from the nearest settled a coil early,
+  // 4.49e-4 m from the vertex the trim puts it on (EXP-122). The seed starts Newton on the right one.
+  // At a closed curve's seam both ends are near p, and the nearer can be the wrong one (5f8e9db3's
+  // edges 6 and 272): the seed's foot is kept when it's within `keep`.
+  if(seed!==undefined&&seed>=a&&seed<=b){const q=newton(seed);if(q.d<r.d||(keep!==undefined&&q.d<=keep))r=q;}
+  return r;
 }
 
 /* ---------------- surfaces: evaluation ---------------- */
