@@ -366,12 +366,7 @@ function contactEdge(e,c,p0,p1,tol){
   // the support can be a second node with the same geometry (0739c559: cylinder 2494 is 2512)
   let i=b.surfaces.indexOf(S);if(i<0)i=b.surfaces.findIndex(q=>sameGeometry(q,S));if(i<0)i=bb.boundary-1;
   if(i<0||i>1)throw Error('blend boundary: support not found');
-  const sp=spineOf(b,tol).curve,cache=new Map(),fn=t=>contact(b,i,G.curvePoint(sp,t),cache);
-  const [lo,hi]=G.curveRange(sp);
-  const paramOf=p=>{const K=400;let best=lo,bd=Infinity;for(let k=0;k<=K;k++){const t=lo+(hi-lo)*k/K,d=dist(fn(t),p);if(d<bd){bd=d;best=t;}}
-    let a=Math.max(lo,best-(hi-lo)/K),z=Math.min(hi,best+(hi-lo)/K);
-    for(let k=0;k<100;k++){const m1=a+(z-a)*0.382,m2=a+(z-a)*0.618;if(dist(fn(m1),p)<dist(fn(m2),p))z=m2;else a=m1;}
-    return (a+z)/2;};
+  const {fn,paramOf,lo,hi}=contactFn(b,i,tol);
   if(!p0){
     // a ring edge: the contact all the way round a closed spine (head_back's edge 362 on blend 3162).
     // It runs the way the edge's chart does, reversed when the edge isn't sameSense.
@@ -383,6 +378,10 @@ function contactEdge(e,c,p0,p1,tol){
     const [x,y]=G.curveRange(r.curve);
     return fwd?{curve:r.curve,t0:x,t1:y,error:r.error}:{curve:r.curve,t0:y,t1:x,error:r.error};
   }
+  return contactFit(fn,paramOf,p0,p1,tol);
+}
+/* The contact curve of support i between two vertices, fitted to fn (spine parameter -> contact). */
+function contactFit(fn,paramOf,p0,p1,tol){
   const ta=paramOf(p0),tb=paramOf(p1),a=Math.min(ta,tb),z=Math.max(ta,tb),ss=[];
   for(let k=0;k<=16;k++)ss.push(a+(z-a)*k/16);
   // a tolerant vertex can sit off the contact curve: further off than the fit tolerance, the curve
@@ -393,6 +392,17 @@ function contactEdge(e,c,p0,p1,tol){
   const r=fitPoints(fn,ss,tol,{ends:ta<tb?[q0,q1]:[q1,q0]});
   const [x,y]=G.curveRange(r.curve);
   return ta<=tb?{curve:r.curve,t0:x,t1:y,error:r.error}:{curve:r.curve,t0:y,t1:x,error:r.error};
+}
+/* The exact contact of support i of blend b as a function of spine parameter, and the spine
+ * parameter of the contact point nearest p. */
+function contactFn(b,i,tol){
+  const sp=spineOf(b,tol).curve,cache=new Map(),fn=t=>contact(b,i,G.curvePoint(sp,t),cache);
+  const [lo,hi]=G.curveRange(sp);
+  const paramOf=p=>{const K=400;let best=lo,bd=Infinity;for(let k=0;k<=K;k++){const t=lo+(hi-lo)*k/K,d=dist(fn(t),p);if(d<bd){bd=d;best=t;}}
+    let a=Math.max(lo,best-(hi-lo)/K),z=Math.min(hi,best+(hi-lo)/K);
+    for(let k=0;k<100;k++){const m1=a+(z-a)*0.382,m2=a+(z-a)*0.618;if(dist(fn(m1),p)<dist(fn(m2),p))z=m2;else a=m1;}
+    return (a+z)/2;};
+  return {fn,paramOf,lo,hi};
 }
 /* SP_CURVE: the surface's image of its 2D B-spline. On a plane the image is itself a B-spline. */
 function spcurveEdge(e,c,p0,p1,tol,vtol){
@@ -488,7 +498,13 @@ function reanchor(S,c,p0,p1,N,tol,tols){
     // the fit's v = 0 contact, 2.43e-3 m from v = 1 (EXP-121). A contact edge (v at 0 or 1) takes the
     // boundary its vertices are on.
     if(Math.min(vc,1-vc)<1e-2){const off=w=>{let s=0;for(const q of [p0,p1]){let b=Infinity;for(let i=0;i<=256;i++)b=Math.min(b,dist(G.surfaceEval(S,i/256,w).p,q));s+=b;}return s;};
-      vc=off(0)<=off(1)?0:1;}
+      vc=off(0)<=off(1)?0:1;
+      // The fit's boundary row v is support v's contact, but only to the fit's tolerance, and an edge
+      // fitted to the row inherits the row's error: f666f342 edges 11196 and 11197 were fitted to
+      // 9.7e-9 and 9.8e-9 m of the row and are 1.28e-8 and 1.19e-8 m from the exact contact, the row
+      // being up to 9.6e-9 m off it (EXP-125). Fit the contact itself, as for a contact edge stored
+      // as an intersection curve (contactEdge).
+      if(S.blend&&p0&&p1){const {fn,paramOf}=contactFn(S.blend,vc,tol);return contactFit(fn,paramOf,p0,p1,tol);}}
     const anchors=q=>{let bt2=0,dq=Infinity;
       for(let i=0;i<=256;i++){const s=dist(G.surfaceEval(S,i/256,vc).p,q);if(s<dq){dq=s;bt2=i/256;}}
       let bvv=bt2,bq=dq;
@@ -596,6 +612,7 @@ function blendSurface(b,face,N,opts){
     const ctrl=[],weights=[];
     for(let i=0;i<nu;i++){ctrl.push([]);weights.push([]);for(let j=0;j<rows;j++){const h=cols[j].ctrl[i];ctrl[i].push([h[0]/h[3],h[1]/h[3],h[2]/h[3]]);weights[i].push(h[3]);}}
     surf={type:'bspline',du:3,dv:2,ctrl,weights,ku,kv:vknots,uClosed:false,vClosed:false,fitted:'blend',spine:sp,radius:r};
+    Object.defineProperty(surf,'blend',{value:b,enumerable:false});
     const bad=[];error=0;
     for(let i=0;i<us.length-1;i++){let e=0;
       for(const f of [0.5,0.25,0.75])for(const v of [0,0.2,0.4,0.5,0.6,0.8,1]){
