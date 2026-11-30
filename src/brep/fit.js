@@ -617,14 +617,18 @@ function blendSurface(b,face,N,opts){
     for(let i=0;i<us.length-1;i++){let e=0;
       for(const f of [0.5,0.25,0.75])for(const v of [0,0.2,0.4,0.5,0.6,0.8,1]){
         const X=G.bsplineSurface(surf,params[i]+(params[i+1]-params[i])*f,v).p;
-        const t=spineParam(sp,X,us[i]),d=Math.abs(dist(X,G.curvePoint(sp,t))-r);e=Math.max(e,d);}
+        const t=spineParam(sp,X,us[i]),C=G.curvePoint(sp,t),d=Math.abs(dist(X,C)-r);e=Math.max(e,d);
+        // a boundary row against its support's contact curve: the distance to the spine can't see a
+        // row that slides along the arc, off the contact (EXP-127). Measured across the curve only,
+        // from its tangent at this station: along it the row may run ahead of the station.
+        if(v===0||v===1){const h=(t1-t0)*1e-5,P=contact(b,v,C,cache),Pa=contact(b,v,G.curvePoint(sp,t-h),cache),Pb=contact(b,v,G.curvePoint(sp,t+h),cache);
+          const T=unit(sub(Pb,Pa)),w=sub(X,P);e=Math.max(e,norm(sub(w,mul(T,dot(w,T)))));}}
       error=Math.max(error,e);if(e>tol)bad.push(i);}
     if(!bad.length||us.length>4000)break;
     const nu2=[],ns=[];
     for(let i=0;i<us.length;i++){nu2.push(us[i]);ns.push(secs[i]);if(bad.includes(i)){const m=(us[i]+us[i+1])/2;nu2.push(m);ns.push(section(m));}}
     us=nu2;secs=ns;
   }
-  // sections were interpolated, but the boundary rows must lie on the supports: check them too
   // uRange: the spine range t0..t1 the fit covers, so SP_CURVE pcurves in the blend's raw (u,v),
   // whose u is the spine curve's own parameter, can be remapped into the fit's [0, 1]; on the
   // surface object itself, because resolve passes only surf through its memo
