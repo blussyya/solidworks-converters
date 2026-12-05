@@ -105,7 +105,82 @@ function earClip(P){
   return out;
 }
 
+// Recover v from the geometry of a coaxial circular trim. Return null
+// for other circles, including the meridians of a torus.
+function circularTrimV(s,c){
+  if(c.type!=='circle'||G.norm(G.cross(c.n,s.a))>1e-13)return null;
+  const torus=s.type==='torus',d=G.sub(c.c,torus?s.c:s.p),z=G.dot(d,s.a);
+  const scale=Math.max(s.r,c.r,torus?s.R:Math.abs(z));
+  if(G.norm(G.sub(d,G.mul(s.a,z)))>1e-13*scale)return null;
+  if(torus){
+    if(Math.abs(Math.hypot(c.r-s.R,z)-s.r)>1e-13*scale)return null;
+    return {v:Math.atan2(z,c.r-s.R),eps:1e-12};
+  }
+  if(Math.abs(Math.cos(s.angle))<=1e-8||Math.abs(c.r-s.r-z*Math.tan(s.angle))>1e-13*scale)return null;
+  return {v:z/Math.cos(s.angle),eps:1e-12*scale};
+}
+
+// Resolve collisions before mapping local points to mesh vertices. The trim
+// segments stay fixed. A diagonal used twice within a previous face cannot
+// also serve as an interior edge of this face.
+function separateDiagonals(pts,tris,boundary,prior,ev,allowFlip){
+  const pair=(a,b)=>a<b?a+','+b:b+','+a;
+  const globalKey=(a,b)=>pts[a].i===undefined||pts[b].i===undefined?null:pair(pts[a].i,pts[b].i);
+  // Only shared sample IDs can coincide with another face's diagonal.
+  // Avoid building full adjacency for faces that have no such collision.
+  const sharedChords=new Map();
+  for(const tri of tris)for(let j=0;j<3;j++){
+    const a=tri[j],b=tri[(j+1)%3],g=globalKey(a,b);
+    if(g!==null&&!boundary.has(pair(a,b)))sharedChords.set(g,(sharedChords.get(g)||0)+1);
+  }
+  const owned=[...sharedChords].filter(([,count])=>count===2).map(([g])=>g);
+  if(!owned.some(g=>prior.has(g))){
+    for(const g of owned)prior.add(g);
+    return;
+  }
+  const uses=new Map(), collisions=[];
+  function add(t){
+    const tri=tris[t];
+    for(let j=0;j<3;j++){
+      const a=tri[j],b=tri[(j+1)%3],k=pair(a,b);
+      if(!uses.has(k))uses.set(k,new Set());
+      uses.get(k).add(t);
+      if(uses.get(k).size===2 && !boundary.has(k) && prior.has(globalKey(a,b)))collisions.push([a,b]);
+    }
+  }
+  function remove(t){
+    const tri=tris[t];
+    for(let j=0;j<3;j++)uses.get(pair(tri[j],tri[(j+1)%3])).delete(t);
+  }
+  function area(a,b,c){const p=pts[a],q=pts[b],r=pts[c];return (q.u-p.u)*(r.v-p.v)-(q.v-p.v)*(r.u-p.u);}
+  tris.forEach((_,t)=>add(t));
+  for(const [a,b] of collisions){
+    const set=uses.get(pair(a,b));if(set.size!==2)continue;
+    const [i,j]=set,x=tris[i],y=tris[j],c=x.find(v=>v!==a&&v!==b),d=y.find(v=>v!==a&&v!==b);
+    if(c===undefined||d===undefined||c===d)throw Error('invalid collision cavity');
+    const along=x[(x.indexOf(a)+1)%3]===b;
+    const l=along?a:b,r=along?b:a;
+    if(y[(y.indexOf(r)+1)%3]!==l)throw Error('inconsistent cavity winding');
+    const alt=pair(c,d);
+    const replace=allowFlip && !boundary.has(alt) && !uses.get(alt)?.size && !prior.has(globalKey(c,d)) &&
+       area(l,d,c)>0 && area(d,r,c)>0;
+    remove(i);remove(j);
+    if(replace){
+      tris[i]=[l,d,c];tris[j]=[d,r,c];add(i);add(j);
+    }else{
+      const u=(pts[l].u+pts[r].u)/2,v=(pts[l].v+pts[r].v)/2;
+      const h=pts.length;pts.push({k:h,u,v,p:ev(u,v).p});
+      tris[i]=[l,h,c];tris[j]=[r,h,d];
+      tris.push([h,r,c],[h,l,d]);add(i);add(j);add(tris.length-2);add(tris.length-1);
+    }
+  }
+  for(const [k,set] of uses)if(set.size===2&&!boundary.has(k)){
+    const [a,b]=k.split(',').map(Number),g=globalKey(a,b);if(g!==null)prior.add(g);
+  }
+}
+
 function tessellate(M,opts={}){
+  const prior=new Set();
   const tol=opts.tolerance||1e-5,vertices=[],key=new Map(),edgeCache=new Map();
   const vid=p=>{const k=p[0]+','+p[1]+','+p[2];let i=key.get(k);if(i===undefined){i=vertices.length;vertices.push(p);key.set(k,i);}return i;};
   const edge=id=>{let s=edgeCache.get(id);if(!s){s=sampleEdge(M.edges.get(id),M,tol).map(p=>({p,i:vid(p)}));edgeCache.set(id,s);}return s;};
@@ -122,6 +197,29 @@ function tessellate(M,opts={}){
     const C=f.cell;
     if(PERIODIC_U.has(s.type)){const r=C?(C.u0+C.u1)/2:circ('u');for(const q of all)q.u=wrapTo(q.u,r);}
     if(s.type==='torus'){const r=C?(C.v0+C.v1)/2:circ('v');for(const q of all)q.v=wrapTo(q.v,r);}
+    // Analytic circular parallels are straight lines in the parameter
+    // polygon. Keep the original samples and normalize only their v.
+    if((s.type==='torus'&&s.R>s.r)||s.type==='cone'){
+      let li=0;
+      for(const loop of f.loops){
+        const count=loop.coedges.reduce((n,co)=>n+edge(co.edge).length-1,0);
+        if(count<2)continue;
+        const points=loopsUV[li++];
+        let start=0;
+        for(const co of loop.coedges){
+          const segments=edge(co.edge).length-1;
+          const trim=circularTrimV(s,M.edges.get(co.edge).curve);
+          if(trim){
+            for(let j=0;j<=segments;j++){
+              const q=points[(start+j)%count];
+              const exact=s.type==='torus'?wrapTo(trim.v,q.v):trim.v;
+              if(Math.abs(q.v-exact)<=trim.eps)q.v=exact;
+            }
+          }
+          start+=segments;
+        }
+      }
+    }
     // a B-surface closed in u or v: put the boundary on one branch, as on a cylinder
     if(s.type==='bspline')for(const [k,on,K,deg] of [['u',s.uPeriodic||s.uClosed,s.ku,s.du],['v',s.vPeriodic||s.vClosed,s.kv,s.dv]]){if(!on)continue;
       const lo=K[deg],hi=K[K.length-deg-1],w=hi-lo,ang=x=>(x-lo)/w*TAU;
@@ -155,6 +253,7 @@ function tessellate(M,opts={}){
     // boundary segments stay as they are; everything else may be split
     const boundary=new Set();for(const L of loops)for(let k=0;k<L.length;k++){const a=L[k].k,b=L[(k+1)%L.length].k;boundary.add(a<b?a+','+b:b+','+a);}
     if(s.type!=='plane')tris=refine(pts,tris,boundary,ev,tol,opts.maxTriangles||200000,su,sv);
+    separateDiagonals(pts,tris,boundary,prior,ev,true);
     // to global indices, outward, no zero-area triangles
     const sign=f.sameSense?1:-1,out=[];
     for(const t of tris){
@@ -165,7 +264,9 @@ function tessellate(M,opts={}){
     }
     faces.push({id:f.id,source:f.source,triangles:out,...(opts.debug?{uv:pts,local:tris}:{})});
   }
-  return {vertices,faces};
+  const result={vertices,faces};
+  require('./torus-facet-repair').repair(result,M,tol);
+  return result;
 }
 
 /* Bisect interior edges, or add centroids, until every triangle is within tol of the surface. */
