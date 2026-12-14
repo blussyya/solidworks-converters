@@ -167,8 +167,8 @@ test('CLI: every command runs on a sample',()=>{
   run('render',c04,path.join(tmp,'a.png'));assert(fs.readFileSync(path.join(tmp,'a.png')).subarray(1,4).toString()==='PNG');
   assert(run('view',c04,'--still').length>1000);
   assert.match(run('help'),/usage: sldprt/);
-  for(const bad of ['garbage','0','-1']){
-    const out=path.join(tmp,'bad.stl'),r=spawnSync(process.execPath,[bin,'convert',c04,'--stl',out,'--scale',bad],{encoding:'utf8'});
+  for(const bad of [['garbage'],['0'],['-1'],[],['--ascii']]){
+    const out=path.join(tmp,'bad.stl'),r=spawnSync(process.execPath,[bin,'convert',c04,'--stl',out,'--scale',...bad],{encoding:'utf8'});
     assert.equal(r.status,2,'--scale '+bad);assert.match(r.stderr,/--scale must be a positive number/);assert(!fs.existsSync(out),'wrote output for --scale '+bad);
   }
   fs.rmSync(tmp,{recursive:true,force:true});

@@ -83,7 +83,7 @@ const commands={
   const brepOpts={allowLargeSections:has(a,'--allow-large-sections')};
   const base=file.replace(/\.[^.\/\\]*$/,''),name=path.basename(base);
   const wantStl=has(a,'--stl')||!has(a,'--step'),wantStep=has(a,'--step')||!has(a,'--stl');
-  const scale=Number(opt(a,'--scale',String(C.SCALE)));
+  const scale=has(a,'--scale')?Number(opt(a,'--scale')):C.SCALE;
   if(!Number.isFinite(scale)||scale<=0){console.error('--scale must be a positive number, got '+JSON.stringify(opt(a,'--scale','')));return 2;}
   const mode=has(a,'--faceted')?'faceted':has(a,'--mesh')?'mesh':'exact';
   const out={input:file};let m=null;

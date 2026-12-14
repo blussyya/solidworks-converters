@@ -15,6 +15,16 @@ const {iR,iZ,CORPUS,needsCorpus}=require('./helpers/common');
 // float32 has ~7 significant decimal digits; at 10 mm that is ~1e-6 mm.
 const TOL=2e-5;
 
+test('ASCII STL keeps adjacent float32 vertices distinct after scaling',()=>{
+ const vertices=[[1,0,0],[1+2**-23,0,0],[1,1,0]];
+ const model={faces:[{vertices,triangles:[[0,1,2]]}]};
+ for(const scale of [1,1000]){
+  const text=C.toSTLAscii(model,{scale});
+  const points=Array.from(text.matchAll(/vertex (.+)/g),m=>m[1].split(' ').map(Number));
+  assert.deepEqual(points,vertices.map(v=>v.map(x=>x*scale)));
+ }
+});
+
 function readBinarySTL(buf){
  // SolidWorks writes binary STL whose first bytes still spell "solid".
  const n=buf.readUInt32LE(80);

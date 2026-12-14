@@ -86,7 +86,8 @@ function toSTLAscii(model,opts){
  opts=opts||{};const s=opts.scale===undefined?SCALE:opts.scale;
  const name=opts.name||'sldprt';
  const L=['solid '+name];
- const fx=v=>v.toExponential(6);
+ // Use the shortest round-trip decimal. Seven significant digits can merge adjacent float32 vertices.
+ const fx=v=>v.toExponential();
  for(const f of model.faces)for(const t of f.triangles){
   const a=f.vertices[t[0]],b=f.vertices[t[1]],c=f.vertices[t[2]];
   if(!a||!b||!c)continue;
