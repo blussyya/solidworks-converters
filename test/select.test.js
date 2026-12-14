@@ -36,3 +36,39 @@ test('a split-line cube is not read as a filleted one, in either candidate order
   for(const want of names)for(const order of [cands,[...cands].reverse()])
     assert.equal(S.choose(cube(want),order,iR,iZ).name,want);
 });
+
+function manager(rows,stamp){
+  const u=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b;};
+  const tag=name=>Buffer.concat([Buffer.from([255,255,1,0,name.length,0]),Buffer.from(name)]);
+  const str=s=>Buffer.concat([Buffer.from([255,254,255,s.length]),Buffer.from(s,'utf16le')]);
+  const bytes=[tag('dmConfigMgrHeader_c'),Buffer.from([rows.length,0]),tag('dmConfigHeader_c')];
+  for(const [i,[flag,id,value]] of rows.entries()){
+    if(i)bytes.push(Buffer.from([3,128]));
+    bytes.push(u(flag),str('name '+id),u(id),u(value),str(''),u(0),u(0),str(''),str(''),u(0));
+  }
+  return {'Contents/CMgrHdr2':Buffer.concat([...bytes,u(0)]),ModelStamps:Buffer.concat([u(0),u(stamp),u(0)])};
+}
+
+test('a stamped configuration breaks only an exact display tie',()=>{
+  const file=fs.readFileSync(path.join(__dirname,'../samples/sw2022/C00_cube_10mm.SLDPRT'));
+  const parsed=P.readBody(file).parsed;
+  const candidates=[0,7].map(id=>({name:'Contents/Config-'+id+'-Partition',parsed}));
+  const choose=s=>S.choose(file,candidates,iR,iZ,s).name;
+  const valid=manager([[0,0,27],[1,7,28]],28);
+  assert.equal(choose(valid),candidates[1].name);
+  for(const bad of [
+    {},manager([[0,0,27],[1,7,28]],27),manager([[1,0,28],[1,7,28]],28),
+    manager([[0,0,28],[1,7,28]],28),manager([[0,0,27],[1,8,28]],28),
+    manager([[0,0,27],[0,7,28]],28),manager([[0,7,27],[1,7,28]],28),
+    {...valid,'Contents/CMgrHdr2':valid['Contents/CMgrHdr2'].subarray(0,-1)}
+  ])assert.equal(choose(bad),candidates[0].name);
+});
+
+test('a manager flag cannot override the display normals',needs,()=>{
+  const fillet=cube('C03_cube_fillet_1mm'),chamfer=cube('C09_cube_chamfer_1mm');
+  const candidates=[fillet,chamfer].map((b,i)=>({name:'Config-'+i+'-Partition',parsed:P.readBody(b).parsed}));
+  const r=S.choose(fillet,candidates,iR,iZ,manager([[0,0,27],[1,1,28]],28));
+  assert.equal(r.matches.length,2);
+  assert.equal(r.name,candidates[0].name);
+  assert.equal(r.tieBreak,undefined);
+});

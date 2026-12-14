@@ -250,9 +250,9 @@ function byDisplay(raw,all,primary,codec,options){
   const S=selector&&selector();
   if(!S||primary.chosenBy!=='lowest'||primary.candidates.length<2)return null;
   const built=primary.candidates.map(name=>{try{return {name,...assemble(all,name,codec,options)};}catch(e){return {name,parsed:{error:e.message}};}});
-  let r;try{r=S.choose(raw,built,codec.inflateRaw,codec.inflate);}catch(e){return null;}
+  let r;try{r=S.choose(raw,built,codec.inflateRaw,codec.inflate,all);}catch(e){return null;}
   if(!r.name)return null;
-  return {...built.find(b=>b.name===r.name),matches:r.matches};
+  return {...built.find(b=>b.name===r.name),matches:r.matches,tieBreak:r.tieBreak};
 }
 
 function readBody(raw,options={},codec){
@@ -264,7 +264,7 @@ function readBody(raw,options={},codec){
     return {source:l.name,kind:l.kind,parsed:parse(l.inner,true,options)};
   }
   const primary=extractPrimary(raw,all,codec,options),picked=byDisplay(raw,all,primary,codec,options);
-  const configuration=picked?{name:picked.name,by:'display',matches:picked.matches}:{name:primary.name,by:primary.chosenBy};
+  const configuration=picked?{name:picked.name,by:'display',matches:picked.matches,...(picked.tieBreak?{tieBreak:picked.tieBreak}:{})}:{name:primary.name,by:primary.chosenBy};
   let {parsed,source,kind}=picked||assemble(all,primary.name,codec,options);
   if(!parsed.error&&!parsed.nodes.some(n=>n.type===14)){
     const start=source;
