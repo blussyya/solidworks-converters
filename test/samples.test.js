@@ -173,3 +173,25 @@ test('CLI: every command runs on a sample',()=>{
   }
   fs.rmSync(tmp,{recursive:true,force:true});
 });
+
+test('binary STL checks scaled coordinates before writing the file',t=>{
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'sldprt-scale-'));
+  t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+  const cube=file('sw2022/C00_cube_10mm.SLDPRT'),out=path.join(tmp,'cube.stl');
+  const convert=scale=>spawnSync(process.execPath,[path.join(__dirname,'..','bin','sldprt.js'),
+    'convert',cube,'--stl',out,'--scale',scale],{encoding:'utf8'});
+  const bad=convert('1e45');
+  assert.equal(bad.status,1);
+  assert.match(bad.stderr,/binary STL.*float32/);
+  assert(!fs.existsSync(out));
+  const good=convert('1000');
+  assert.equal(good.status,0,good.stderr);
+  const buf=fs.readFileSync(out);
+  assert.equal(buf.readUInt32LE(80),12);
+  const coords=[];
+  for(let i=84;i<buf.length;i+=50)for(let j=12;j<48;j+=4)coords.push(buf.readFloatLE(i+j));
+  assert(coords.every(Number.isFinite));
+  assert.equal(Math.max(...coords)-Math.min(...coords),10);
+  assert.equal(convert('1e45').status,1);
+  assert.deepEqual(fs.readFileSync(out),buf);
+});

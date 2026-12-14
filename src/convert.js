@@ -71,10 +71,10 @@ function toSTLBinary(model,opts){
   const n=triNormal(a,b,c);
   dv.setFloat32(o,n[0],true);dv.setFloat32(o+4,n[1],true);dv.setFloat32(o+8,n[2],true);
   const pts=[a,b,c];
-  for(let i=0;i<3;i++){
-   dv.setFloat32(o+12+i*12,pts[i][0]*s,true);
-   dv.setFloat32(o+16+i*12,pts[i][1]*s,true);
-   dv.setFloat32(o+20+i*12,pts[i][2]*s,true);
+  for(let i=0;i<3;i++)for(let axis=0;axis<3;axis++){
+   const value=Math.fround(pts[i][axis]*s);
+   if(!Number.isFinite(value))throw new RangeError('binary STL coordinate exceeds the finite float32 range; check the scale');
+   dv.setFloat32(o+12+i*12+axis*4,value,true);
   }
   dv.setUint16(o+48,0,true);
   o+=50;
