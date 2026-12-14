@@ -10,7 +10,7 @@
  * faces at tolerant vertices (300f9732: 2.5e-8 m), so those parts miss and fall back (EXP-098).
  * Tied configurations in the corpus export identical STEP, but the test can't guarantee that, so
  * several matches are ranked by how well the display mesh's vertices and normals sit on each
- * one's surfaces (meshResidual), and equal ones keep the lowest ID. With no match, or no display,
+ * one's surfaces (meshResidual), and exact ties use the stamped header when available, else the lowest ID. With no match, or no display,
  * the caller keeps the lowest ID.
  *
  * Isomorphic: Node, or a browser script after src/display.js, src/geom/eval.js, src/brep/native.js
@@ -135,8 +135,50 @@ function better(a,b){
   return a.pos<b.pos;
 }
 
+/* EXP-131: older CMgrHdr2 has one flagged dmConfigHeader_c. Trust it only
+ * when the unique matching ModelStamps value agrees. Unknown layouts abstain. */
+function stampedId(streams){
+  if(!streams)return null;
+  const h=streams['Contents/CMgrHdr2']||streams.CMgrHdr2,m=streams.ModelStamps;
+  if(!h||!m||m.length!==12)return null;
+  const view=new DataView(h.buffer,h.byteOffset,h.byteLength);
+  const stamp=new DataView(m.buffer,m.byteOffset,m.byteLength).getUint32(4,true);
+  let at=0,active=null,matched=null;
+  const tag=s=>{
+    for(let i=0;i<s.length;i++)if(h[at++]!==s.charCodeAt(i))return false;
+    return true;
+  };
+  const word=()=>{const n=view.getUint32(at,true);at+=4;return n;};
+  const string=()=>{
+    if(!tag('\xff\xfe\xff')||at>=h.length||h[at]===255)return false;
+    const length=h[at++];
+    at+=2*length;
+    return at<=h.length;
+  };
+  if(!stamp||!tag('\xff\xff\x01\x00\x13\x00dmConfigMgrHeader_c')||at+2>h.length)return null;
+  const count=view.getUint16(at,true);at+=2;
+  if(!tag('\xff\xff\x01\x00\x10\x00dmConfigHeader_c'))return null;
+  const seen=new Set();
+  for(let i=0;i<count;i++){
+    if(i&&!tag('\x03\x80'))return null;
+    if(at+4>h.length)return null;
+    const flag=word();
+    if(flag>1||!string()||at+8>h.length)return null;
+    const id=word(),value=word();
+    if(seen.has(id))return null;
+    seen.add(id);
+    if(flag){if(active!==null)return null;active=id;}
+    if(value===stamp){if(matched!==null)return null;matched=id;}
+    if(!string())return null;
+    at+=8;
+    if(!string()||!string())return null;
+    at+=4;
+  }
+  return at+4===h.length&&active===matched?active:null;
+}
+
 /* candidates: [{name, parsed}] in ascending ID order. Returns {name|null, matches, rows}. */
-function choose(raw,candidates,inflateRaw,inflateZlib){
+function choose(raw,candidates,inflateRaw,inflateZlib,streams){
   const d=display.parseSLDPRT(raw,inflateRaw,inflateZlib),want=displayBox(d),rows=[];
   if(!want)return {name:null,matches:[],rows,reason:'no display bounds'};
   for(const c of candidates){
@@ -147,14 +189,21 @@ function choose(raw,candidates,inflateRaw,inflateZlib){
   }
   const fits=rows.filter(r=>r.gap<=BAR),matches=fits.map(r=>r.name);
   // Face count and box can tie different shapes (EXP-098: cubes with a fillet, a chamfer or
-  // 3-5 mm holes all pass). The mesh residual breaks the tie; equal residuals keep the lowest ID.
-  let pick=fits[0];
+  // 3-5 mm holes all pass). The mesh residual breaks the tie; only identical finite scores may use the header.
+  let pick=fits[0],tieBreak;
   if(fits.length>1){
     for(const r of fits)try{r.residual=meshResidual(d,r.model);}catch(e){r.residual={pos:Infinity,ang:Math.PI/2};}
     for(const r of fits)if(better(r.residual,pick.residual))pick=r;
+    const {pos,ang}=pick.residual;
+    const tied=fits.filter(r=>r.residual.pos===pos&&r.residual.ang===ang);
+    if(tied.length>1&&Number.isFinite(pos)&&Number.isFinite(ang)){
+      const id=stampedId(streams);
+      const marked=id===null?null:tied.find(r=>r.name==='Contents/Config-'+id+'-Partition'||r.name==='Config-'+id+'-Partition');
+      if(marked){pick=marked;tieBreak='CMgrHdr2';}
+    }
   }
   for(const r of rows)delete r.model;
-  return {name:pick?pick.name:null,matches,rows,displayFaces:d.faces.length};
+  return {name:pick?pick.name:null,matches,rows,displayFaces:d.faces.length,tieBreak};
 }
 
 return {choose,displayBox,brepBox,meshResidual,BAR};

@@ -46,9 +46,27 @@ test('the configuration active at save time is the one read',needsOnline,()=>{
   }
 });
 
+test('the stamped manager header resolves identical display fits',needsOnline,()=>{
+  for(const [sha,id,matches] of [['629adcec',4,[0,1,4]],['70477058',1,[0,1,4]],['516a7dc5',1,[0,1]],['afc71d14',1,[0,1]]]){
+    const bytes=part(sha),c=P.readBody(bytes).configuration;
+    // Independent saved name, not used by the selector. These four names need no XML unescaping.
+    const streams=P.streams(bytes);
+    const xml=Buffer.from(streams['docProps/ISolidWorksInformation.xml']).toString();
+    const name=/<property name="SW-Configuration Name"[^>]*><vt:lpstr>([^<&]+)</.exec(xml)[1];
+    const header=Buffer.from(streams['Contents/CMgrHdr2']);
+    const key=Buffer.concat([Buffer.from([255,254,255,name.length]),Buffer.from(name,'utf16le')]);
+    const at=header.indexOf(key);
+    assert(at>=0,sha);
+    assert.equal(header.readUInt32LE(at+key.length),id,sha);
+    assert.equal(c.tieBreak,'CMgrHdr2',sha);
+    assert.equal(c.name,'Contents/Config-'+id+'-Partition',sha);
+    assert.deepEqual(c.matches,matches.map(n=>'Contents/Config-'+n+'-Partition'),sha);
+  }
+});
+
 test('without ModelHeaders the display picks the configuration (EXP-098)',needsOnline,()=>{
   // the lowest ID was 56 mm off in 118a3cb0 and 0.1 mm off in 289756ce
-  for(const [sha,id,matches] of [['118a3cb0',268,[268]],['289756ce',21,[21]],['629adcec',0,[0,1,4]]]){
+  for(const [sha,id,matches] of [['118a3cb0',268,[268]],['289756ce',21,[21]]]){
     const c=P.readBody(part(sha)).configuration;
     assert.equal(c.by,'display',sha);
     assert.equal(+/Config-(\d+)-Partition$/.exec(c.name)[1],id,sha);
