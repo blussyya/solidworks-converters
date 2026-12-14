@@ -2,7 +2,7 @@
 /**
  * sldprt — read SolidWorks .SLDPRT part files without SolidWorks.
  *
- * Node.js API. Every function accepts a file path, a Buffer, a Uint8Array or an ArrayBuffer.
+ * Node.js API. The file readers accept a file path, a Buffer, a Uint8Array or an ArrayBuffer.
  * The browser builds on the isomorphic pieces directly (src/display.js, src/container/*,
  * src/inflate.js); see web/.
  *
@@ -17,6 +17,7 @@
  *                        faceted; {mode:'faceted'}: every face as triangles
  *   readBrep(file, opts) the native Parasolid body: typed nodes + graph checks;
  *                        opts.allowLargeSections bypasses the aggregate section limit
+ *   brep.chartParameters(intersection)  estimated native parameter at each chart point, or null
  *   volume(file, opts)   exact enclosed volume of the native body, m³
  *                                                                    (docs/format/parasolid.md)
  */
@@ -95,5 +96,5 @@ function readBrep(input,opts){
 }
 
 module.exports={parse,info,toSTL,meshModel:model,toSTEP,readBrep,volume,inflateRaw,inflateZlib,
-  brep:{model:nativeModel.build,volume:brepVolume.volume},step:{read:stepReader.readBrep,write:stepWriter.write},
+  brep:{model:nativeModel.build,chartParameters:nativeModel.chartParameters,volume:brepVolume.volume},step:{read:stepReader.readBrep,write:stepWriter.write},
   display,convert,container:{modern,ole,blast},parasolid:{xt,partition,topology:graph.topology,census:graph.census}};

@@ -81,7 +81,8 @@ function build(parsed){
         if(out.surface.type==='cone'){const k=1/Math.cos(out.surface.angle);out.c2={...c2,ctrl:c2.ctrl.map(q=>[q[0],q[1]*k,...q.slice(2)])};}
         break;}
       case 'INTERSECTION':{const ch=node(v.chart).values;
-        out={type:'intersection',surfaces:v.surface.map(surface),chart:ch.hvec,chordalError:ch.chordal_error,start:limit(v.start),end:limit(v.end),node:v.node_id};break;}
+        out={type:'intersection',surfaces:v.surface.map(surface),chart:ch.hvec,
+          baseParameter:ch.base_parameter,baseScale:ch.base_scale,chordalError:ch.chordal_error,start:limit(v.start),end:limit(v.end),node:v.node_id};break;}
     }
     if(!out)throw Error('B-rep: unsupported curve '+c.name+' (node '+i+')');
     out.node=v.node_id;curves.set(i,out);return out;
@@ -174,5 +175,38 @@ function build(parsed){
   return {source:'parasolid',unit:'m',vertices,edges,faces,bodies};
 }
 
-return {build};
+// EXP-147. At a chart join, both chords give the same parameter speed
+// along the intersection tangent. Its sign cancels in the ratio.
+// Return null when the geometry cannot determine a stable projection.
+function chartParameters(c){
+  if(!c||c.type!=='intersection'||!Array.isArray(c.chart)||c.chart.length<2||
+     !Number.isFinite(c.baseParameter)||!Number.isFinite(c.baseScale)||c.baseScale<=0)return null;
+  const out=[c.baseParameter];
+  let scale=c.baseScale,prev;
+  for(let i=1;i<c.chart.length;i++){
+    const p=c.chart[i-1],q=c.chart[i];
+    if(!p||!q||p.length!==3||q.length!==3||!p.every(Number.isFinite)||!q.every(Number.isFinite))return null;
+    const d=G.sub(q,p),length=G.norm(d);
+    if(!(length>0)||!Number.isFinite(length))return null;
+    const dir=G.unit(d);
+    if(prev){
+      let a,b;
+      try{[a,b]=c.surfaces.map(s=>G.surfaceFoot(s,p));}catch{return null;}
+      // Reject a projection onto a different branch (distances in metres).
+      if(!a||!b||!(G.dist(a.q,p)<=1e-8&&G.dist(b.q,p)<=1e-8))return null;
+      const cross=G.cross(a.n,b.n);
+      if(G.norm(cross)<1e-6)return null;
+      const tangent=G.unit(cross),left=G.dot(tangent,prev),right=G.dot(tangent,dir);
+      if(left*right<=0||Math.min(Math.abs(left),Math.abs(right))<1e-6)return null;
+      scale*=left/right;
+    }
+    const t=out[i-1]+length*scale;
+    if(!Number.isFinite(t)||t<=out[i-1])return null;
+    out.push(t);
+    prev=dir;
+  }
+  return out;
+}
+
+return {build,chartParameters};
 });
