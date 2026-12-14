@@ -42,6 +42,27 @@
     try{if(r.u(start+128)===0&&r.u(start+132)===1&&isArr(start+136,12,100))return {layout:'C',size:132,a8:null};}catch(e){}
     r.arr(start+132,8,100);   // none fits: report the layout A failure, as before
   }
+  // EXP-140: a cosmetic thread can interrupt a layout A face before its ID.
+  // Walk the nested strip arrays. Do not search arbitrary appearance bytes for tags.
+  function afterThread(r,start,limit){
+    const header=[1,96,2, 4,100,2,2,1,1, 4,100,1,2,1,0, 2];
+    if(header.some((v,i)=>r.u(start+4*i)!==v))throw Error('Unknown thread prefix');
+    const strips=r.arr(start+4*header.length,4,8);
+    if(strips.header[3]!==2)throw Error('Unknown thread strips');
+    const pos=r.arr(strips.end,12,100),norm=r.arr(pos.end,12,100);
+    const lengths=r.words(strips);
+    if(lengths.some(n=>n<3)||lengths[0]+lengths[1]!==pos.header[3]||norm.header[3]!==pos.header[3])
+      throw Error('Invalid thread array counts');
+    // Marker, nine doubles (including unset values), two zero words, then the face ID.
+    const id=norm.end+84;
+    if(id+100>limit||r.u(norm.end)!==1||r.u(id-8)!==0||r.u(id-4)!==0||
+       !r.u(id)||r.u(id+28)!==4002||!r.u(id+96))
+      throw Error('Invalid thread face trailer');
+    const axis=[4,12,20].map(k=>r.f64(id+k));
+    if(!axis.every((x,i)=>x===r.f64(norm.end+4+8*i))||!(Math.abs(Math.hypot(...axis)-1)<1e-8))
+      throw Error('Inconsistent thread axis');
+    return id;
+  }
   function metadata(r,start,limit){
     const L=recordLayout(r,start),a8=L.a8===null?null:r.arr(L.a8,8,100),at=a8?a8.end:start+L.size;
     const flag=r.u(at),positions=r.arr(at+4,12,100),normals=r.arr(positions.end,12,100);
@@ -49,10 +70,10 @@
     if(scalarFlag===1)for(let i=0;i<2;i++){const a=r.arr(o,4,100);scalarArrays.push({offset:o,values:r.floats(a)});o=a.end;}
     else if(scalarFlag!==0)throw Error('Unknown optional-scalar flag at '+(o-4));
     const reserved=[r.u(o),r.u(o+4),r.u(o+8)];o+=12;
-    // Nonzero here means the record has no id/tag block; on some of them an appearance block
-    // (colour, material strings) sits in its place. 994 records in 21 corpus parts, and 0 of the
-    // 13,533 records that have an id block (EXP-099, blind-checked).
-    if(reserved.some(x=>x!==0))throw Error('Metadata has no id block (reserved words '+reserved.join(',')+')');
+    const thread=L.layout==='A'&&reserved[0]===1&&reserved[1]===96&&reserved[2]===2;
+    if(thread)o=afterThread(r,o-12,limit);
+    // Other nonzero prefixes can introduce appearance data instead of an ID block.
+    else if(reserved.some(x=>x!==0))throw Error('Metadata has no id block (reserved words '+reserved.join(',')+')');
     const rawId=r.u(o),direction=[r.f64(o+4),r.f64(o+12),r.f64(o+20)];o+=28;
     const typeTag=r.u(o),parameters=Array.from({length:8},(_,i)=>r.f64(o+4+i*8)),count=r.u(o+68);
     if(typeTag<4001||typeTag>4010)throw Error('Unknown surface tag '+typeTag+' at '+o);  // tags seen: 4001-4010
