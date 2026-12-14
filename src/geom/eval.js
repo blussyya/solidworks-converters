@@ -221,6 +221,29 @@ function rotate(q,a,t){const c=Math.cos(t),s=Math.sin(t);return add(add(mul(q,c)
 function surfaceNormal(s,u,v){const e=surfaceEval(s,u,v);return unit(cross(e.du,e.dv));}
 /* How far p - e.p is from the normal: its largest component along a unit tangent, in metres. */
 function lateral(w,e){const a=norm(e.du),b=norm(e.dv);return Math.max(a?Math.abs(dot(w,e.du))/a:0,b?Math.abs(dot(w,e.dv))/b:0);}
+/* A circle swept along d projects to an ellipse normal to d. For exterior points
+ * the closest foot lies in the query quadrant. The angular stationarity equation
+ * divided by sin(t) cos(t) increases there, so bisection cannot enter the
+ * two-cycle seen in EXP-155. Keep seeded continuation and interior ties separate. */
+function exteriorSweep(s,p){
+  const c=s.curve,D=s.d,w=sub(p,c.c),ratio=dot(c.n,D);
+  if(!(c.r>0&&Math.abs(ratio)>1e-12))return null;
+  const yAxis=cross(c.n,c.x),dx=dot(D,c.x),dy=dot(D,yAxis);
+  const base=dx||dy?Math.atan2(dx,-dy):0;
+  const X=add(mul(c.x,Math.cos(base)),mul(yAxis,Math.sin(base))),Y=cross(D,X);
+  const x=dot(w,X)/c.r,y=dot(w,Y)/c.r*Math.sign(ratio),b=Math.abs(ratio);
+  if(!(Math.hypot(x,y/b)>1))return null;
+  let lo=0,hi=Math.PI/2;
+  for(let i=0;i<56;i++){
+    const t=(lo+hi)/2,sn=Math.sin(t),cs=Math.cos(t);
+    if(Math.abs(x)*sn-b*Math.abs(y)*cs<(1-b*b)*sn*cs)lo=t;
+    else hi=t;
+  }
+  const t=(lo+hi)/2;
+  let u=base+Math.atan2(Math.sign(y)*Math.sin(t),Math.sign(x)*Math.cos(t));
+  if(u<0)u+=TAU;
+  return {u,v:dot(sub(p,curvePoint(c,u)),D)};
+}
 /* Parameters of the point on s nearest p. Closed form on the analytic surfaces (u in (-π, π]);
  * otherwise sampling followed by Gauss-Newton. `near` optionally seeds the search. */
 function surfaceInverse(s,p,near){
@@ -258,6 +281,9 @@ function surfaceInverse(s,p,near){
       if(near){const x=bsplineNewton(q,p,near.u,near.v,true);if(x)return x;}
       const r=surfaceInverse(q,p,near);if(!out(r))return r;
       return bsplineNewton(q,p,r.u,r.v,true)||r;}
+  }
+  if(!near&&s.type==='swept'&&s.curve.type==='circle'){
+    const foot=exteriorSweep(s,p);if(foot)return foot;
   }
   return genericInverse(s,p,near);
 }
