@@ -5,7 +5,7 @@
  *
  *   sldprt info    <model.SLDPRT> [--allow-large-sections] what is in the file
  *   sldprt parse   <model.SLDPRT>                      display mesh as JSON (stdout)
- *   sldprt convert <model.SLDPRT> [--stl F] [--step F] [--ascii] [--mesh|--faceted] [--scale N] [--allow-large-sections]
+ *   sldprt convert <model.SLDPRT> [--stl F] [--step F] [--ascii | --stl-layout sw2011|sw2022] [--mesh|--faceted] [--scale N] [--allow-large-sections]
  *   sldprt brep    <model.SLDPRT> [--json|--nodes] [--volume] [--allow-large-sections] native Parasolid body
  *   sldprt render  <model.SLDPRT> [out.png]            six-view PNG contact sheet
  *   sldprt view    <model.SLDPRT> [--still] [--dark]   interactive terminal viewer
@@ -19,13 +19,17 @@ const USAGE=`usage: sldprt <command> [options]
   info    <model.SLDPRT> [--allow-large-sections]
                                             container, streams, versions, counts, B-rep census
   parse   <model.SLDPRT>                    display mesh as JSON on stdout
-  convert <model.SLDPRT> [--stl out.stl] [--step out.step] [--ascii] [--mesh|--faceted] [--scale N]
+  convert <model.SLDPRT> [--stl out.stl] [--step out.step] [--ascii | --stl-layout sw2011|sw2022] [--mesh|--faceted] [--scale N]
                                             --allow-large-sections bypasses the aggregate section limit
                                             STL and/or STEP; with neither flag both are written
                                             next to the input. STEP is exact, from the B-rep;
                                             --mesh writes it from the display mesh (planes exact,
                                             the rest triangles), --faceted all triangles. --scale
                                             applies to STL and mesh STEP (exact STEP is in mm)
+                                            --stl-layout writes a binary solid header with the
+                                            input stem (1 to 74 printable ASCII characters).
+                                            sw2011 also clears negative zero in facet normals.
+                                            Neither layout changes the triangulation.
   brep    <model.SLDPRT> [--json | --nodes] [--volume] [--allow-large-sections]
                                             native Parasolid B-rep: node census and graph checks
                                             (--json: summary as JSON, --nodes: every typed node,
@@ -83,6 +87,10 @@ const commands={
   const brepOpts={allowLargeSections:has(a,'--allow-large-sections')};
   const base=file.replace(/\.[^.\/\\]*$/,''),name=path.basename(base);
   const wantStl=has(a,'--stl')||!has(a,'--step'),wantStep=has(a,'--step')||!has(a,'--stl');
+  const stlLayout=has(a,'--stl-layout')?opt(a,'--stl-layout',''):undefined;
+  if(stlLayout!==undefined&&(!wantStl||has(a,'--ascii')||!['sw2011','sw2022'].includes(stlLayout))){
+   console.error('--stl-layout requires binary STL output and sw2011 or sw2022');return 2;
+  }
   const scale=has(a,'--scale')?Number(opt(a,'--scale')):C.SCALE;
   if(!Number.isFinite(scale)||scale<=0){console.error('--scale must be a positive number, got '+JSON.stringify(opt(a,'--scale','')));return 2;}
   const mode=has(a,'--faceted')?'faceted':has(a,'--mesh')?'mesh':'exact';
@@ -90,7 +98,7 @@ const commands={
   const mesh=()=>{if(m)return m;
    m=S.meshModel(file,brepOpts);out.mesh=m.source;out.faces=m.faceCount;out.triangles=m.triangleCount;return m;};
   if(wantStl){const f=opt(a,'--stl',base+'.converted.stl');
-   const buf=has(a,'--ascii')?Buffer.from(C.toSTLAscii(mesh(),{scale,name}),'ascii'):C.toSTLBinary(mesh(),{scale});
+   const buf=has(a,'--ascii')?Buffer.from(C.toSTLAscii(mesh(),{scale,name}),'ascii'):C.toSTLBinary(mesh(),{scale,name,stlLayout});
    fs.writeFileSync(f,buf);out.stl={file:f,bytes:buf.length,format:has(a,'--ascii')?'ascii':'binary'};}
   if(wantStep){const f=opt(a,'--step',base+'.converted.step');let r;
    if(mode==='exact'){

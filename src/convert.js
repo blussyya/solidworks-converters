@@ -63,13 +63,24 @@ function toSTLBinary(model,opts){
   tris.push([a,b,c]);
  }
  const buf=new Uint8Array(84+50*tris.length),dv=new DataView(buf.buffer);
- const head='Converted from SLDPRT display mesh by converter/v0.1';
+ let head='Converted from SLDPRT display mesh by converter/v0.1';
+ // These layouts only control serialization. A leading "solid" can confuse
+ // readers that distinguish ASCII from binary STL by the first five bytes.
+ if(opts.stlLayout!==undefined){
+  if(!['sw2011','sw2022'].includes(opts.stlLayout))throw Error('expected STL layout sw2011 or sw2022');
+  if(typeof opts.name!=='string'||!opts.name.length||opts.name.length>74||/[^ -~]/.test(opts.name))
+   throw Error('STL layout requires a name of 1 to 74 printable ASCII characters');
+  head=('solid '+opts.name).padEnd(80,' ');
+ }
  for(let i=0;i<head.length;i++)buf[i]=head.charCodeAt(i);
  dv.setUint32(80,tris.length,true);
  let o=84;
  for(const [a,b,c] of tris){
   const n=triNormal(a,b,c);
-  dv.setFloat32(o,n[0],true);dv.setFloat32(o+4,n[1],true);dv.setFloat32(o+8,n[2],true);
+  for(let j=0;j<3;j++){
+   const value=Math.fround(n[j]);
+   dv.setFloat32(o+4*j,opts.stlLayout==='sw2011'&&value===0?0:value,true);
+  }
   const pts=[a,b,c];
   for(let i=0;i<3;i++)for(let axis=0;axis<3;axis++){
    const value=Math.fround(pts[i][axis]*s);
@@ -83,6 +94,7 @@ function toSTLBinary(model,opts){
 }
 
 function toSTLAscii(model,opts){
+ if(opts&&opts.stlLayout!==undefined)throw Error('STL layout requires binary STL');
  opts=opts||{};const s=opts.scale===undefined?SCALE:opts.scale;
  const name=opts.name||'sldprt';
  const L=['solid '+name];
