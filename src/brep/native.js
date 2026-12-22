@@ -33,6 +33,36 @@
 })(typeof self!=='undefined'?self:this,function(G){
 'use strict';
 
+// EXP-2268, EXP-2271 and EXP-2300. The declared count limits the distinct pairs;
+// the XT node still holds every physical pair, including the null/zero suffix.
+function countedKnots(n,lookup,axis=''){
+  const v=n.values,key=axis+'knots',count=v['n_'+key],degree=v[axis+'degree'],controls=v['n_'+axis+'vertices'];
+  const K=lookup(v[key]),M=lookup(v[axis+'knot_mult']);
+  const label='B-rep: NURBS '+n.index+' '+(axis?axis[0]+' knots':'curve knots');
+  if(!Number.isSafeInteger(degree)||!Number.isSafeInteger(controls)||
+     degree<1||controls<=degree||!Number.isSafeInteger(count)||count<2)
+    throw Error(label+': invalid declared dimensions');
+  const knots=K?.values.knots,mult=M?.values.mult;
+  if(K?.type!==128||M?.type!==127||!Array.isArray(knots)||!Array.isArray(mult)||
+     knots.length!==K.length||mult.length!==M.length||knots.length!==mult.length||knots.length<count)
+    throw Error(label+': physical arrays do not cover the declared knot pairs');
+  for(let i=count;i<knots.length;i++){
+    if(v[axis+'periodic']||knots[i]!==null||mult[i]!==0)
+      throw Error(label+': unverified spare knot pair at index '+i);
+  }
+  let total=0;
+  for(let i=0;i<count;i++){
+    if(!Number.isFinite(knots[i])||(i&&knots[i-1]>=knots[i])||
+       !Number.isSafeInteger(mult[i])||mult[i]<1||mult[i]>degree+1)
+      throw Error(label+': invalid knot or multiplicity at index '+i);
+    total+=mult[i];
+  }
+  if(total!==controls+degree+1)throw Error(label+': expanded count differs from controls + degree + one');
+  const out=[];
+  for(let i=0;i<count;i++)for(let j=0;j<mult[i];j++)out.push(knots[i]);
+  return out;
+}
+
 function build(parsed){
   if(parsed.error)throw Error('B-rep not fully read: '+parsed.error);
   const m=new Map(parsed.nodes.map(n=>[n.index,n])),node=i=>{const n=m.get(i);if(!n)throw Error('B-rep: missing node '+i);return n;};
@@ -40,23 +70,22 @@ function build(parsed){
   const arr=(i,key)=>node(i).values[key];
 
   function nurbsCurve(nc){
-    const v=nc.values,dim=v.vertex_dim,flat=arr(v.bspline_vertices,'vertices'),mult=arr(v.knot_mult,'mult'),kn=arr(v.knots,'knots');
+    const v=nc.values,dim=v.vertex_dim,flat=arr(v.bspline_vertices,'vertices');
     const space=v.rational?dim-1:dim;if(space!==2&&space!==3)throw Error('B-rep: B-curve with vertex_dim '+dim);
     const ctrl=[],weights=v.rational?[]:null;
     for(let i=0;i<v.n_vertices;i++){const q=flat.slice(i*dim,i*dim+dim),w=v.rational?q[dim-1]:1;
       if(v.rational)weights.push(w);
       ctrl.push([q[0]/w,q[1]/w,space===3?q[2]/w:0]);}
-    const knots=[];mult.forEach((k,i)=>{for(let j=0;j<k;j++)knots.push(kn[i]);});
+    const knots=countedKnots(nc,i=>m.get(i));
     return {type:'bspline',degree:v.degree,ctrl,weights,knots,closed:!!v.closed,periodic:!!v.periodic,dim:space};
   }
   function nurbsSurface(ns){
     const v=ns.values,dim=v.vertex_dim,flat=arr(v.bspline_vertices,'vertices');
-    const knots=(mk,kk)=>{const mult=arr(mk,'mult'),kn=arr(kk,'knots'),out=[];mult.forEach((k,i)=>{for(let j=0;j<k;j++)out.push(kn[i]);});return out;};
     const ctrl=[],weights=v.rational?[]:null;
     for(let i=0;i<v.n_u_vertices;i++){ctrl.push([]);if(weights)weights.push([]);
       for(let j=0;j<v.n_v_vertices;j++){const o=(i*v.n_v_vertices+j)*dim,q=flat.slice(o,o+dim);   // v varies fastest
         if(v.rational){const w=q[dim-1];weights[i].push(w);ctrl[i].push([q[0]/w,q[1]/w,q[2]/w]);}else ctrl[i].push(q.slice(0,3));}}
-    return {type:'bspline',du:v.u_degree,dv:v.v_degree,ctrl,weights,ku:knots(v.u_knot_mult,v.u_knots),kv:knots(v.v_knot_mult,v.v_knots),uPeriodic:!!v.u_periodic,vPeriodic:!!v.v_periodic,uClosed:!!v.u_closed,vClosed:!!v.v_closed};
+    return {type:'bspline',du:v.u_degree,dv:v.v_degree,ctrl,weights,ku:countedKnots(ns,i=>m.get(i),'u_'),kv:countedKnots(ns,i=>m.get(i),'v_'),uPeriodic:!!v.u_periodic,vPeriodic:!!v.v_periodic,uClosed:!!v.u_closed,vClosed:!!v.v_closed};
   }
   function limit(i){if(!i)return null;const v=node(i).values;return {type:v.type,p:v.hvec[0],hvec:v.hvec};}
   // Curves and surfaces are memoised by node, so geometry shared in the file is shared here.
@@ -208,5 +237,5 @@ function chartParameters(c){
   return out;
 }
 
-return {build,chartParameters};
+return {build,chartParameters,countedKnots};
 });

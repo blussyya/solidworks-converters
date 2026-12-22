@@ -36,3 +36,21 @@ corpus tests are reported as skipped, not passed.
 `fixtures/display-golden.json` is the SHA-256 of every file's complete display parse as produced
 by `parser/v0.3`. If a change alters any parse, the golden test names the file. Regenerate it
 only when the change is intended, and say why in the commit.
+
+
+## Native-only source controls
+
+Run `node test/run.js native-no-display` with `SLDPRT_CORPUS` set to the research
+corpus and `SLDPRT_NATIVE_CONTROLS` set to a local directory of authorized fixtures.
+For the two ordinary-primary files, use `<full-SHA-256>.sldprt` names from
+`native-no-display.test.js`. The tests do not fetch or bundle those files.
+The archived LocalBodies control is found through `SLDPRT_CORPUS`.
+Absent corpora skip their tests; the wrong file in a configured path fails the hash check.
+
+[EXP2356][routes] pins the source routes and topology. [EXP2372][volumes]
+bounds the native volumes. The test separately checks the exported STL for closure,
+nonzero triangle area and genus. It reads exact STEP back into the converter and
+checks the volume interval. It does not compare SolidWorks STL bytes.
+
+[routes]: https://github.com/blussyya/sldprt-research-dump/blob/035ab2c39ecb8eb572e7f0ed76eaa7f4f1f4af51/knowledge/evidence/scripts/EXP2356/EXP2356.md
+[volumes]: https://github.com/blussyya/sldprt-research-dump/blob/2597131e3fe375260c84d3b4d27bf34ec157cb5b/knowledge/evidence/scripts/EXP2372/EXP2372.md

@@ -30,8 +30,11 @@ const USAGE=`usage: sldprt <command> [options]
                                             input stem (1 to 74 printable ASCII characters).
                                             sw2011 also clears negative zero in facet normals.
                                             Neither layout changes the triangulation.
+                                            --strict-native requires a certified native solid
+                                            for analytic STEP. STL still needs a saved mesh.
   brep    <model.SLDPRT> [--json | --nodes] [--volume] [--allow-large-sections]
                                             native Parasolid B-rep: node census and graph checks
+                                            --strict-native checks source and ownership
                                             (--json: summary as JSON, --nodes: every typed node,
                                             --volume: exact volume; --allow-large-sections bypasses
                                             the aggregate section limit for trusted files
@@ -84,7 +87,7 @@ const commands={
  },
  convert(a){
   const file=need(a,'convert'),C=require('../src/convert'),S=require('../src');
-  const brepOpts={allowLargeSections:has(a,'--allow-large-sections')};
+  const strictNative=has(a,'--strict-native'),brepOpts={allowLargeSections:has(a,'--allow-large-sections'),strictNative};
   const base=file.replace(/\.[^.\/\\]*$/,''),name=path.basename(base);
   const wantStl=has(a,'--stl')||!has(a,'--step'),wantStep=has(a,'--step')||!has(a,'--stl');
   const stlLayout=has(a,'--stl-layout')?opt(a,'--stl-layout',''):undefined;
@@ -94,7 +97,9 @@ const commands={
   const scale=has(a,'--scale')?Number(opt(a,'--scale')):C.SCALE;
   if(!Number.isFinite(scale)||scale<=0){console.error('--scale must be a positive number, got '+JSON.stringify(opt(a,'--scale','')));return 2;}
   const mode=has(a,'--faceted')?'faceted':has(a,'--mesh')?'mesh':'exact';
-  const out={input:file};let m=null;
+  const out={input:file};let m=null,strictStep=null;
+  if(strictNative&&mode!=='exact'){console.error('--strict-native requires analytic STEP, not --mesh or --faceted');return 2;}
+  if(strictNative&&wantStep)strictStep=S.toSTEP(file,{name,...brepOpts});
   const mesh=()=>{if(m)return m;
    m=S.meshModel(file,brepOpts);out.mesh=m.source;out.faces=m.faceCount;out.triangles=m.triangleCount;return m;};
   if(wantStl){const f=opt(a,'--stl',base+'.converted.stl');
@@ -102,23 +107,26 @@ const commands={
    fs.writeFileSync(f,buf);out.stl={file:f,bytes:buf.length,format:has(a,'--ascii')?'ascii':'binary'};}
   if(wantStep){const f=opt(a,'--step',base+'.converted.step');let r;
    if(mode==='exact'){
-    try{r=S.toSTEP(file,{name,...brepOpts});}
+    try{r=strictStep||S.toSTEP(file,{name,...brepOpts});}
     catch(e){console.log(JSON.stringify(out,null,2));console.error('exact STEP failed: '+e.message+'\n--mesh or --faceted writes STEP from the display mesh instead');return 1;}
    }else{const x=C.toSTEP(mesh(),{scale,name,mode:mode==='faceted'?'faceted':'auto'});r={text:x.text,report:{mode,...x.report}};}
    fs.writeFileSync(f,r.text);out.step={file:f,bytes:r.text.length,...r.report};}
   console.log(JSON.stringify(out,null,2));return 0;
  },
  brep(a){
-  const S=require('../src'),file=need(a,'brep'),opts={allowLargeSections:has(a,'--allow-large-sections')};const r=S.readBrep(file,opts);
-  if(has(a,'--nodes')){process.stdout.write(json({source:r.source,kind:r.kind,header:r.parsed.header,error:r.parsed.error,nodes:r.parsed.nodes.map(n=>({type:n.type,name:n.name,index:n.index,values:n.values}))})+'\n');return r.parsed.error?1:0;}
-  const sum={source:r.source,kind:r.kind,schema:r.parsed.header&&r.parsed.header.schema,error:r.parsed.error,terminated:r.parsed.terminated,
+  const S=require('../src'),file=need(a,'brep'),opts={allowLargeSections:has(a,'--allow-large-sections'),strictNative:has(a,'--strict-native')};
+  const strictVolume=opts.strictNative&&has(a,'--volume'),input=strictVolume?fs.readFileSync(file):file;
+  const r=S.readBrep(input,opts),verifiedVolume=strictVolume?S.volume(input,opts):null;
+  const volumeFields=verifiedVolume?{volumeM3:verifiedVolume.volume,certificate:verifiedVolume.native.certificate}:{};
+  if(has(a,'--nodes')){process.stdout.write(json({source:r.source,kind:r.kind,...volumeFields,header:r.parsed.header,error:r.parsed.error,nodes:r.parsed.nodes.map(n=>({type:n.type,name:n.name,index:n.index,values:n.values}))})+'\n');return r.parsed.error?1:0;}
+  const sum={source:r.source,kind:r.kind,...volumeFields,...(opts.strictNative?{configuration:r.configuration,sourceProof:r.sourceProof,ownership:r.ownership}:{}),schema:r.parsed.header&&r.parsed.header.schema,error:r.parsed.error,terminated:r.parsed.terminated,
    nodes:r.parsed.nodes.length,census:S.parasolid.census(r.parsed),graphChecks:r.graph.checks,graphErrors:r.graph.errors,unresolvedPointers:r.parsed.unresolved.length};
   if(has(a,'--json')){console.log(JSON.stringify(sum,null,2));return sum.error||sum.graphErrors.length?1:0;}
   console.log(`source   ${sum.source} (${sum.kind})\nschema   ${sum.schema}\nnodes    ${sum.nodes}${sum.error?'  — stopped: '+sum.error:''}`);
   console.log('census   '+Object.entries(sum.census).map(([k,v])=>`${k}×${v}`).join('  '));
   console.log(`graph    ${sum.graphChecks} checks, ${sum.graphErrors.length} failed${sum.graphErrors.length?':\n  '+sum.graphErrors.slice(0,20).join('\n  '):''}`);
-  if(has(a,'--volume')){let v;try{v=S.volume(a[0],opts);}catch(e){v={error:e.message};}
-   console.log('volume   '+(v.error?'not computed: '+v.error:v.volume===undefined?'not computed: unsupported '+v.unsupported.join(', '):(v.volume*1e9).toFixed(6)+' mm³ (exact, from the B-rep)'));}
+  if(has(a,'--volume')){let v;try{v=verifiedVolume||S.volume(file,opts);}catch(e){v={error:e.message};}
+   console.log('volume   '+(v.error?'not computed: '+v.error:v.volume===undefined?'not computed: unsupported '+v.unsupported.join(', '):(v.volume*1e9).toFixed(6)+(opts.strictNative?' mm³ (estimate from certified source)':' mm³ (exact, from the B-rep)')));}
   return sum.error||sum.graphErrors.length?1:0;
  },
  render(a){

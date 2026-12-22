@@ -72,6 +72,32 @@ function streams(raw,codec){
   return out;
 }
 
+/* Preserve directory identity before loading selected native streams.
+ * Compatibility streams() can scan headers and collapse duplicate names. */
+function strictStreams(raw,codec){
+  const ole=modern.isOLE2(raw)?OLE.read(raw):null;
+  const entries=ole?ole.entries.filter(e=>e.type===2):modern.readDirectory(raw);
+  if(!entries)throw Error('strict native source: no readable stream directory');
+  const result=Object.create(null),seen=new Set();
+  for(const e of entries){
+    if(!/^(?:Contents\/)?(?:CMgrHdr2|Header2|ModelStamps|Config-\d+-(?:Partition|ModelHeader|Body))$/i.test(e.name)&&
+       !/(?:^|\/)LocalBodies$/i.test(e.name))continue;
+    const name=e.name.toLowerCase();
+    if(seen.has(name))throw Error('strict native source: duplicate stream '+e.name);
+    seen.add(name);
+    let value;
+    Object.defineProperty(result,e.name,{enumerable:true,get(){
+      if(value!==undefined)return value;
+      if(e.size>MAX)throw Error('strict native source: stream exceeds the size limit');
+      const b=ole?ole.stream(e):u8(codec.inflateRaw(raw.subarray(e.dataStart,e.dataStart+e.compSize)));
+      if(b.length!==e.size||(!ole&&modern.crc32(b)!==e.crc))
+        throw Error('strict native source: invalid stream '+e.name);
+      value=b;return value;
+    }});
+  }
+  return result;
+}
+
 /* The chunks of the section at `pos` (size already read), joined. Throws on a bad frame. */
 function payload(b,pos,size,codec,options={}){
   const end=pos+4+size-8,parts=[];let p=pos+20,total=0;
@@ -139,7 +165,9 @@ function extractPrimary(raw,all,codec,options={}){
   raw=u8(raw);codec=codec||defaultCodec;
   const s=all||streams(raw,codec),candidates=partitionNames(Object.keys(s));
   if(!candidates.length)throw Error('No Config-N-Partition stream');
-  const {name,by}=activePartition(s,candidates),stream=s[name];
+  const choose=selector&&selector()?.chooseNative;
+  if(options.strictNative&&!choose)throw Error('strict native configuration: typed selector unavailable');
+  const {name,by}=options.strictNative?choose(s,candidates):activePartition(s,candidates),stream=s[name];
   if(hex(stream.subarray(4,20))!==GUID_HEX)throw Error(name+' does not start with the section GUID');
   const size=u32(stream,0);
   return {name,stream,candidates,chosenBy:by,inner:payload(stream,0,size,codec,options),compressedBytes:size-32};
@@ -244,6 +272,210 @@ function assemble(all,name,codec,options){
   return {parsed,source,kind};
 }
 
+
+function strictCheck(ok,why){if(!ok)throw Error('strict native archive: '+why);}
+function complete(q){return !q.error&&q.terminated&&q.total===q.consumed;}
+
+/* Only the one empty WORLD replacement variant verified in EXP2356. */
+function checkEmptyHistory(head,q,delta){
+  const [world]=q.nodes;
+  strictCheck(complete(q)&&q.nodes.length===1&&world.name==='WORLD'&&!world.pointers.length,'primary is not an empty WORLD');
+  const r=new xt.Reader(delta,true),h=r.header(),word=()=>r.num('d'),node=()=>r.num('n');
+  const eq=(got,want)=>strictCheck(got===want,'unsupported or nonempty history stage');
+  eq(h.schema,q.header.schema);eq(h.littleEndian,false);
+  eq(node(),3);eq(r.byte(),255);eq(r.ptr(),world.values.highest_id);
+  const stage=r.ptr();
+  eq(word(),world.values.current_id);
+  eq(node(),4);eq(r.byte(),255);eq(r.ptr(),stage);
+  const next=r.ptr();strictCheck(stage>0&&next>0&&stage!==next,'invalid history links');
+  for(let i=0;i<3;i++)eq(r.ptr(),0);
+  // Header words before the fork marker. The last is not a geometry pointer.
+  for(let i=0;i<3;i++)eq(word(),0);
+  word();eq(r.byte(),0);eq(word(),world.values.current_id);
+  eq(node(),1);eq(node(),1); // No insertions.
+  eq(node(),1);eq(word(),world.index); // No removals.
+  eq(node(),world.type);
+  const [decl]=q.edits;
+  const layout=head.subarray(decl.start,decl.end);
+  for(const byte of layout)eq(r.byte(),byte);
+  eq(r.ptr(),world.index);
+  for(const f of decl.fields){
+    eq(f.count,1);
+    const v=r.value(f.kind);
+    if(f.kind==='p'){eq(v,0);eq(r.byte(),1);}
+    else if(!['alive','highest_id','current_id'].includes(f.name))eq(v,world.values[f.name]);
+  }
+  eq(node(),1);eq(node(),1);
+  eq(node(),4);eq(r.ptr(),next);eq(r.ptr(),0);eq(r.ptr(),stage);
+  eq(r.ptr(),0);eq(r.ptr(),0);
+  for(let i=0;i<4;i++)eq(word(),0);
+  eq(r.byte(),0);eq(word(),1);eq(node(),1);eq(node(),1);
+  eq(r.p,delta.length);
+}
+
+function localFrame(b,codec,options){
+  // One named FeatureBodies entry, with a bounded frame and no second entry.
+  strictCheck(b.length>=35&&u32(b,0)===1&&b[4]===255&&b[5]===254&&b[6]===255&&b[7]>0&&b[7]<255,'expected one named LocalBodies entry');
+  const nameEnd=8+2*b[7],p=nameEnd+18;
+  strictCheck(p+28<=b.length&&b[nameEnd+7]===0&&u32(b,nameEnd+4)===1&&
+    u32(b,nameEnd+13)===b.length-p+1&&b[p-1]===0&&isGuid(b,p+4),'LocalBodies wrapper has unsupported lengths or flags');
+  const f=sections(b,p,codec,options);
+  strictCheck(!f.error&&f.out.length===1&&f.out[0].kind==='plain','LocalBodies does not contain one complete plain frame');
+  return f.out[0];
+}
+function ownAttribute(q,by,body,name){
+  const values=[];
+  for(const n of q.nodes){
+    if(n.name!=='ATTRIBUTE'||n.values.owner!==body.index)continue;
+    const d=by.get(n.values.definition),label=by.get(d?.values.identifier)?.values.string;
+    if(d?.name!=='ATTRIB_DEF'||label!==name)continue;
+    const fields=n.values.fields.map(i=>by.get(i)).filter(x=>x?.name==='INT_VALUES');
+    strictCheck(fields.length===1&&fields[0].values.values.length===1,'invalid BODY '+name);
+    values.push(fields[0].values.values[0]);
+  }
+  strictCheck(values.length===1,'expected one BODY '+name);
+  return values[0];
+}
+
+/* EXP2356/2372 prove the rectangular planar case. In particular, a closed graph
+ * does not establish incidence, and a BODY resolution is not a local tolerance. */
+function rectangularArchive(q){
+  strictCheck(complete(q)&&!q.header.littleEndian,'incomplete frame');
+  const ids=new Map(q.nodes.map(n=>[n.index,n]));
+  const types=new Set(('BODY REGION SHELL FACE LOOP FIN EDGE VERTEX PLANE LINE POINT '+
+    'ATTRIBUTE ATTRIB_DEF ATT_DEF_ID INT_VALUES REAL_VALUES CHAR_VALUES UNICODE_VALUES LIST POINTER_LIS_BLOCK').split(' '));
+  strictCheck(q.nodes.every(n=>types.has(n.name)),'unsupported records in the rectangular archive');
+  strictCheck(q.unresolved.every(u=>{
+    const n=ids.get(u.from)?.name;
+    return n==='ATTRIB_DEF'&&u.field==='next'||n==='BODY'&&['next','previous'].includes(u.field);
+  }),'unresolved geometry or ownership pointer');
+  const of=name=>q.nodes.filter(n=>n.name===name);
+  const [B,...more]=of('BODY');
+  strictCheck(B?.values.body_type===1&&!more.length&&!of('WORLD').length&&
+    !B.values.owner&&!B.values.child&&!B.values.ref_instance&&!B.values.surface&&!B.values.curve&&!B.values.point&&
+    ![B.values.next,B.values.previous].some(i=>i&&ids.has(i)),'expected one owned solid BODY');
+  const member=ownAttribute(q,ids,B,'BODY_IN_LIGHTWEIGHT_PERM');
+  const atom=ownAttribute(q,ids,B,'ATOM_ID_2001');
+  strictCheck(member===1&&Number.isSafeInteger(atom)&&atom>0,'missing BODY membership or atom identity');
+  const same=(a,b)=>a.length===b.length&&new Set(a).size===a.length&&a.every(x=>b.includes(x));
+  const get=(id,name)=>{const n=ids.get(id);strictCheck(n?.name===name,'expected '+name+' '+id);return n;};
+  const list=(id,name,next='next',prev=null)=>{
+    const seen=new Set();let prior=0;
+    while(id){const n=get(id,name);strictCheck(!seen.has(id)&&(!prev||n.values[prev]===prior),'invalid '+name+' list');seen.add(id);prior=id;id=n.values[next];}
+    return [...seen];
+  };
+  const all=(name,seen)=>strictCheck(same(seen,of(name).map(x=>x.index)),'unowned '+name+' records');
+  const rv=list(B.values.region,'REGION','next','previous');all('REGION',rv);
+  strictCheck(rv.length===2&&same(rv.map(k=>ids.get(k).values.type),['S','V']),'expected solid and void regions');
+  const sh=[],both={};
+  for(const r of rv){
+    const region=get(r,'REGION').values,which=list(region.shell,'SHELL');
+    strictCheck(region.body===B.index&&which.length===1,'invalid region owner or shell count');
+    for(const s of which){
+      const shell=get(s,'SHELL').values;sh.push(s);
+      strictCheck(shell.region===r&&(!shell.body||shell.body===B.index)&&
+        !shell.edge&&!shell.vertex,'invalid shell owner or free geometry');
+      for(const [tag,next,prev,role] of [['face','next','previous','shell'],['front_face','next_front','previous_front','front_shell']]){
+        const faces=list(shell[tag],'FACE',next,prev);
+        if(faces.length){
+          strictCheck(!both[tag]&&faces.every(f=>ids.get(f).values[role]===s),'invalid shell face roster');
+          both[tag]={s,faces,region:region.type};
+        }
+      }
+    }
+  }
+  all('SHELL',sh);
+  strictCheck(both.face?.s===B.values.shell&&both.face.region==='S'&&both.front_face?.region==='V'&&both.face.s!==both.front_face.s,'invalid BODY shell');
+  const faces=both.face.faces;
+  all('FACE',faces);all('FACE',both.front_face.faces);
+  strictCheck(faces.length===6,'expected six rectangular faces');
+  const edges=list(B.values.edge,'EDGE','next','previous'),verts=list(B.values.vertex,'VERTEX','next','previous');
+  all('EDGE',edges);all('VERTEX',verts);
+  strictCheck(edges.length===12&&verts.length===8,'expected a rectangular edge and vertex roster');
+  const pointIds=[],points=new Map();
+  for(const v of verts){
+    const a=get(v,'VERTEX').values,p=get(a.point,'POINT').values;
+    strictCheck(a.owner===B.index&&a.tolerance===null&&p.owner===v&&p.pvec.every(Number.isFinite),'invalid vertex or point owner');
+    pointIds.push(a.point);points.set(v,p.pvec);
+  }
+  all('POINT',pointIds);
+  const axes=[0,1,2].map(i=>[...new Set([...points.values()].map(p=>p[i]))].sort((a,b)=>a-b));
+  strictCheck(axes.every(a=>a.length===2)&&new Set([...points.values()].map(p=>p.join(','))).size===8,'vertices do not form a rectangular box');
+  const unitAxis=d=>Array.isArray(d)&&d.length===3&&d.filter(x=>Math.abs(x)===1).length===1&&d.filter(x=>x===0).length===2?d.findIndex(x=>x!==0):-1;
+  const fins=[],loops=[],planes=[],sides=new Set(),lines=new Map(),use=new Map();
+  const sense=x=>x==='+'?1:x==='-'?-1:0;
+  for(const f of faces){
+    const a=get(f,'FACE').values,s=get(a.surface,'PLANE').values,l=get(a.loop,'LOOP').values;
+    const axis=unitAxis(s.normal),x=unitAxis(s.x_axis),side=axis<0?-1:axes[axis].indexOf(s.pvec[axis]);
+    strictCheck(a.tolerance===null&&s.owner===f&&!s.geometric_owner&&
+      axis>=0&&x>=0&&axis!==x&&side>=0&&sense(a.sense)*sense(s.sense)*s.normal[axis]===2*side-1,'invalid or nonrectangular face carrier');
+    strictCheck(l.face===f&&!l.next&&l.fin,'invalid single face loop');
+    planes.push(a.surface);loops.push(a.loop);sides.add(axis+','+side);
+    let id=l.fin;const cycle=[],used=new Set();
+    do {
+      const j=get(id,'FIN').values,g=get(j.other,'FIN').values,e=get(j.edge,'EDGE').values,c=get(e.curve,'LINE').values;
+      const A=points.get(g.vertex),D=points.get(j.vertex),d=unitAxis(c.direction),sign=sense(j.sense);
+      strictCheck(fins.length<24&&j.loop===a.loop&&g.other===id&&g.edge===j.edge&&sign&&sense(g.sense)===-sign&&
+        !j.curve&&!g.curve&&e.owner===B.index&&e.tolerance===null&&c.owner===j.edge&&!c.geometric_owner&&
+        e.fin===(sign===1?id:j.other)&&get(j.forward,'FIN').values.backward===id&&
+        get(get(j.forward,'FIN').values.other,'FIN').values.vertex===j.vertex,'invalid reciprocal FIN or carrier');
+      strictCheck(A&&D&&d>=0&&d!==axis&&A[axis]===s.pvec[axis]&&D[axis]===s.pvec[axis]&&
+        Math.sign(D[d]-A[d])===c.direction[d]*sense(c.sense)*sign&&
+        A.every((z,i)=>i===d||z===D[i]&&z===c.pvec[i])&&c.pvec.every(Number.isFinite),'LINE does not contain its own FIN interval');
+      cycle.push(A);used.add(g.vertex);fins.push(id);lines.set(j.edge,e.curve);
+      use.set(j.edge,(use.get(j.edge)||0)+1);id=j.forward;
+    }while(id!==l.fin);
+    const u=(axis+1)%3,v=(axis+2)%3;
+    // Integer grid orientation avoids choosing a distance or planarity tolerance.
+    const uv=cycle.map(p=>[axes[u].indexOf(p[u]),axes[v].indexOf(p[v])]);
+    const area=uv.reduce((sum,[x,y],i)=>{const [a,b]=uv[(i+1)%uv.length];return sum+x*b-y*a;},0);
+    strictCheck(used.size===4&&cycle.length===4&&area===2*(2*side-1),'invalid rectangle order');
+  }
+  all('LOOP',loops);all('FIN',fins);
+  for(const [slot,name] of [['surface','PLANE'],['curve','LINE'],['point','POINT']])
+    all(name,list(B.values['boundary_'+slot],name,'next','previous'));
+  all('PLANE',planes);all('LINE',[...lines.values()]);
+  strictCheck(sides.size===6&&edges.every(e=>use.get(e)===2),'incomplete rectangular boundary');
+  for(const v of verts){
+    let id=ids.get(v).values.fin;
+    const owned=fins.filter(f=>ids.get(f).values.vertex===v),seen=[];
+    while(id&&!seen.includes(id)){
+      const j=get(id,'FIN').values;strictCheck(j.vertex===v,'invalid vertex ring');seen.push(id);id=j.next_at_vx;
+    }
+    strictCheck(same(owned,seen)&&(!id||id===ids.get(v).values.fin),'incomplete vertex ring');
+  }
+  return {body:B.index,atom,member,faces:faces.length};
+}
+
+function assembleStrict(all,name,codec,options){
+  const stream=all[name],w=sections(stream,0,codec,options);
+  strictCheck(!w.error&&w.out[0]?.kind==='partition'&&w.out.filter(r=>r.kind==='partition').length===1,'invalid ordinary partition chain');
+  const [head,...history]=w.out,parsed=parse(head.body,true,options);
+  strictCheck(complete(parsed),'incomplete ordinary transmit');
+  const cfg=/^(?:Contents\/)?(Config-\d+)-Partition$/.exec(name)[1];
+  const localName=cfg+'-FeatureBodies/LocalBodies',local=all[localName];
+  const competitors=Object.keys(all).filter(k=>k!==localName&&(
+    /(?:^|\/)LocalBodies$/i.test(k)&&(!/Config-\d+-FeatureBodies\//i.test(k)||k.toLowerCase().includes(cfg.toLowerCase()+'-featurebodies/'))||
+    new RegExp('(?:^|/)'+cfg+'-Body$','i').test(k)));
+  strictCheck(!competitors.length,'competing local BODY source');
+  if(parsed.nodes.some(n=>n.name==='BODY'||n.name==='FACE')){
+    strictCheck(!local,'ordinary BODY and LocalBodies both present');
+    const body=parsed.nodes.filter(n=>n.name==='BODY');
+    strictCheck(body.length===1&&body[0].values.body_type===1&&parsed.nodes.some(n=>n.name==='FACE'),'expected one ordinary solid BODY');
+    strictCheck(!parsed.unresolved.length,'unresolved ordinary pointer');
+    const member=ownAttribute(parsed,new Map(parsed.nodes.map(n=>[n.index,n])),body[0],'BODY_IN_LIGHTWEIGHT_PERM');
+    strictCheck(member===1,'ordinary BODY is not an active member');
+    return {parsed,source:name,kind:'partition',sourceProof:{body:body[0].index,member,section:0}};
+  }
+  strictCheck(local&&history.length===1&&history[0].kind==='deltas','no checked same-configuration archive route');
+  checkEmptyHistory(head.body,parsed,history[0].body);
+  const frame=localFrame(local,codec,options),body=parse(frame.body,true,options);
+  strictCheck(body.header?.schema===parsed.header.schema,'archive schema differs from ordinary schema');
+  const proof=rectangularArchive(body);
+  return {parsed:body,source:localName,kind:'archive local',sourceProof:{...proof,section:0,offset:frame.start,
+    emptyPrimary:name,checkedEmptyHistoryStages:1,unresolvedNonGeometryPointers:body.unresolved.length}};
+}
+
 /* Without ModelHeaders the lowest ID was the only rule, and it is wrong in 118a3cb0 (56 mm) and
  * 289756ce (0.1 mm). The display picks instead when exactly one geometry fits it (select.js). */
 function byDisplay(raw,all,primary,codec,options){
@@ -257,13 +489,19 @@ function byDisplay(raw,all,primary,codec,options){
 
 function readBody(raw,options={},codec){
   raw=u8(raw);codec=codec||options.codec||defaultCodec;
-  const all=streams(raw,codec);
+  const all=options.strictNative?strictStreams(raw,codec):streams(raw,codec);
   if(modern.isOLE2(raw)&&!partitionNames(Object.keys(all)).length){
+    if(options.strictNative)throw Error('strict native configuration: unnumbered legacy source');
     const l=legacyBody(all);
     if(!l)throw Error('No Parasolid body: no Config-N-Partition, Config-N-Body or transmit stream (a part with no solid has none)');
     return {source:l.name,kind:l.kind,parsed:parse(l.inner,true,options)};
   }
-  const primary=extractPrimary(raw,all,codec,options),picked=byDisplay(raw,all,primary,codec,options);
+  const primary=extractPrimary(raw,all,codec,options);
+  if(options.strictNative){
+    const r=assembleStrict(all,primary.name,codec,options);
+    return {...r,partitions:primary.candidates,configuration:{name:primary.name,by:primary.chosenBy}};
+  }
+  const picked=byDisplay(raw,all,primary,codec,options);
   const configuration=picked?{name:picked.name,by:'display',matches:picked.matches,...(picked.tieBreak?{tieBreak:picked.tieBreak}:{})}:{name:primary.name,by:primary.chosenBy};
   let {parsed,source,kind}=picked||assemble(all,primary.name,codec,options);
   if(!parsed.error&&!parsed.nodes.some(n=>n.type===14)){
@@ -280,5 +518,5 @@ function readBody(raw,options={},codec){
   return {source,kind,parsed,partitions:primary.candidates,configuration};
 }
 
-return {GUID,streams,sections,extractPrimary,survey,legacyBody,assemble,readBody,merge};
+return {GUID,streams,sections,extractPrimary,survey,legacyBody,assemble,assembleStrict,readBody,merge};
 });

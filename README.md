@@ -30,6 +30,20 @@ sldprt convert part.SLDPRT --step out.step --stl out.stl --ascii
 
 If the converter can't hit the tolerance on a face, it stops with an error instead of writing a mesh that's quietly wrong.
 
+Use `sldprt convert part.SLDPRT --strict-native --step out.step` to require an
+independently selected native solid and a supported whole-solid geometry check
+before writing analytic STEP. The certificate describes the literal source, not
+the rounded numbers in the millimetre STEP file. Unsupported or ambiguous
+sources fail. `--strict-native` still lets STL use a complete saved display mesh;
+it does not triangulate a native body. The default conversion paths are unchanged.
+
+In Node, pass `{strictNative:true}` to `readBrep` to check just source selection
+and ownership. `toSTEP` with the same option also checks geometry and includes
+the certificate in `report.native`. Strict native reads load the input bytes, but do
+not parse or decompress saved display data. `brep --strict-native --volume`
+reports the volume of a certified source or exits with an error if the
+geometry check cannot prove it.
+
 ## Other commands
 
 - `sldprt info part.SLDPRT` shows the container, streams, which SolidWorks version saved it and which one created it, and a count of the B-rep. Add `--json` for machine output.
