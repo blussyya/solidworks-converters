@@ -206,5 +206,95 @@ function choose(raw,candidates,inflateRaw,inflateZlib,streams){
   return {name:pick?pick.name:null,matches,rows,displayFaces:d.faces.length,tieBreak};
 }
 
-return {choose,displayBox,brepBox,meshResidual,BAR};
+
+/* The widths and trailers are from the checked CMgrHdr2 rows in EXP-191.
+ * Sizing alone never selects a row: every row and its marker must parse. */
+function activeRows(bytes){
+  const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const marker=(at,s)=>at>=0&&at+s.length<=bytes.length&&[...s].every((c,i)=>bytes[at+i]===c.charCodeAt(0));
+  if(!marker(0,'\xff\xff\x01\x00\x13\x00dmConfigMgrHeader_c')||
+     !marker(27,'\xff\xff\x01\x00\x10\x00dmConfigHeader_c'))return null;
+  const count=d.getUint16(25,true);
+  if(!count||count>Math.floor((bytes.length-49)/24))return null;
+  const alternatives=[];
+  for(const [extra,footer] of [[0,0],[4,4],[4,12],[8,12],[16,8],[16,12]]){
+    let at=49;
+    const u8=()=>d.getUint8(at++);
+    const u16=()=>{const v=d.getUint16(at,true);at+=2;return v;};
+    const u32=()=>{const v=d.getUint32(at,true);at+=4;return v;};
+    const str=()=>{
+      let n=u8(),width=1;
+      if(n===255){
+        n=u16();
+        if(n===65534){width=2;n=u8();if(n===255)n=u16();}
+        if(n===65535)n=u32();
+      }
+      at+=n*width;
+      if(at>bytes.length)throw Error('string outside row');
+    };
+    try{
+      const rows=[],ids=new Set();
+      for(let i=0;i<count;i++){
+        const flag=u32();
+        str();
+        const id=u32(),stamp=u32();
+        if(flag>1||ids.has(id))throw Error('invalid flag or duplicate row');
+        ids.add(id);
+        str();u32();u32();str();str();at+=extra;
+        if(i+1<count&&u16()!==0x8003)throw Error('row separator');
+        rows.push({flag,id,stamp});
+      }
+      if(at+footer===bytes.length)alternatives.push(rows);
+    }catch(_){/* A row grammar must consume the frame exactly. */}
+  }
+  return alternatives.length===1?alternatives[0]:null;
+}
+
+/* No bounds, saved mesh, rollback, or geometry identity enters this decision.
+ * EXP-2356 uses a complete flagged row for older files, plus an identical
+ * ModelHeader in Header2 when numbered ModelHeaders are present. */
+function chooseNative(streams,candidates){
+  const fail=why=>{throw Error('strict native configuration: '+why);};
+  const entries=Object.entries(streams);
+  const one=label=>{
+    const m=entries.filter(([name])=>name.toLowerCase().replace(/^contents\//,'')===label.toLowerCase());
+    if(m.length>1)fail('duplicate '+label+' stream');
+    return m[0]?.[1];
+  };
+  const cmgr=one('CMgrHdr2'),rows=cmgr&&activeRows(cmgr);
+  if(!rows)fail('unrecognised or missing CMgrHdr2; no independently selected configuration');
+  const active=rows.filter(r=>r.flag===1);
+  if(active.length!==1)fail('expected one active CMgrHdr2 row');
+  const id=active[0].id,numbers=new Set();
+  let selected;
+  for(const name of candidates){
+    const m=/^(?:Contents\/)?Config-(\d+)-Partition$/i.exec(name);
+    if(!m||Number(m[1])>0xffffffff||numbers.has(Number(m[1])))fail('ambiguous numbered partitions');
+    numbers.add(Number(m[1]));
+    if(Number(m[1])===id)selected=name;
+  }
+  if(!selected)fail('active Config-'+id+' has no compatible Partition');
+  const h2=one('Header2'),headers=new Map();
+  for(const [name,bytes] of entries){
+    const m=/^(?:Contents\/)?Config-(\d+)-ModelHeader$/i.exec(name);
+    if(!m)continue;
+    const n=Number(m[1]);
+    if(n>0xffffffff||headers.has(n))fail('ambiguous numbered ModelHeaders');
+    headers.set(n,bytes);
+  }
+  if(headers.size){
+    const matches=[...headers].filter(([,b])=>h2?.length&&b.length===h2.length&&b.every((v,i)=>v===h2[i]));
+    if(matches.length!==1||matches[0][0]!==id)fail('Header2 does not uniquely confirm active Config-'+id);
+  }
+  const stamps=one('ModelStamps');
+  if(stamps?.length===12){
+    const stamp=new DataView(stamps.buffer,stamps.byteOffset,stamps.byteLength).getUint32(4,true);
+    const matches=stamp?rows.filter(r=>r.stamp===stamp):[];
+    if(matches.length===1&&matches[0].id!==id)fail('ModelStamps conflicts with active Config-'+id);
+  }
+  return {name:selected,by:headers.size?'flag-and-header':'flag'};
+}
+
+
+return {choose,chooseNative,displayBox,brepBox,meshResidual,BAR};
 });

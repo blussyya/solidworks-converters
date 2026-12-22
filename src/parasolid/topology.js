@@ -35,5 +35,127 @@ function topology(r){
 /* Counts by node name, e.g. {BODY:1, FACE:6, EDGE:12, ...}. */
 function census(r){return r.nodes.reduce((a,n)=>(a[n.name]=(a[n.name]||0)+1,a),{});}
 
-return {topology,census};
+
+/* EXP-2309/2315: a surface points to its FACE-use chain head. Neither
+ * that head nor another geometrically equal surface can own someone
+ * else's FIN. Verify literal ancestry before evaluating any curve. */
+function verifyNativeOwnership(r,checked=topology(r)){
+  const fail=why=>{throw Error('strict native topology: '+why);};
+  if(checked.errors.length)fail(checked.errors[0]);
+  const m=new Map(r.nodes.map(n=>[n.index,n]));
+  if(m.size!==r.nodes.length)fail('duplicate native node address');
+  const all=t=>r.nodes.filter(n=>n.type===t);
+  const typed=(id,t,role)=>{
+    const n=m.get(id);
+    if(n?.type!==t)fail(role+' -> '+id+': wrong or missing node type');
+    return n;
+  };
+  const [body,...extras]=all(12);
+  if(!body||extras.length||r.hidden?.length||body.values.body_type!==1)
+    fail('expected one selected solid BODY');
+  const chain=(id,t,next,previous,role,visit)=>{
+    const seen=new Set();
+    let before=0;
+    while(id!==0){
+      if(seen.has(id))fail(role+': repeated address '+id);
+      const n=typed(id,t,role);
+      if(previous&&n.values[previous]!==before)fail(role+': wrong '+previous+' on '+id);
+      seen.add(id);
+      visit(n);before=id;id=n.values[next];
+    }
+    return seen;
+  };
+  const shells=new Set(),back=new Set(),front=new Set();
+  const regions=chain(body.values.region,19,'next','previous','BODY region chain',region=>{
+    if(region.values.body!==body.index)fail('REGION '+region.index+' belongs to a different BODY');
+    chain(region.values.shell,13,'next',null,'REGION shell chain',shell=>{
+      const s=shell.index;
+      if(shell.values.region!==region.index||shells.has(s)||
+         (shell.values.body!==0&&shell.values.body!==body.index))fail('invalid SHELL '+s+' ownership');
+      shells.add(s);
+      function faceChain(first,next,prev,owner,roster){
+        chain(first,14,next,prev,'SHELL '+s+' '+owner+' chain',f=>{
+          if(f.values[owner]!==s||roster.has(f.index))fail('FACE '+f.index+' is not uniquely owned by '+owner);
+          roster.add(f.index);
+        });
+      }
+      faceChain(shell.values.face,'next','previous','shell',back);
+      faceChain(shell.values.front_face,'next_front','previous_front','front_shell',front);
+    });
+  });
+  if(regions.size!==all(19).length||shells.size!==all(13).length||!shells.has(body.values.shell))
+    fail('BODY region and shell roster is incomplete');
+  const faces=all(14),groups=new Map(),fins=new Map(),visitedLoops=new Set();
+  if(!faces.length||back.size!==faces.length||front.size!==faces.length)
+    fail('BODY needs both complete FACE shell routes');
+  for(const face of faces){
+    const {surface,shell,front_shell}=face.values;
+    if(shell===front_shell)fail('FACE '+face.index+' has the same shell on both sides');
+    if(!groups.has(surface))groups.set(surface,new Set());
+    groups.get(surface).add(face.index);
+    chain(face.values.loop,15,'next',null,'FACE '+face.index+' loop chain',loop=>{
+      if(visitedLoops.has(loop.index)||loop.values.face!==face.index)
+        fail('LOOP '+loop.index+' not uniquely reached from actual FACE');
+      visitedLoops.add(loop.index);
+      // topology() has checked the reciprocal topology in this LOOP. Do
+      // not substitute surface.owner when retaining the actual FIN face.
+      let at=loop.values.fin;
+      do{
+        const fin=typed(at,17,'LOOP FIN');
+        if(fins.has(at))fail('FIN '+at+' visited more than once');
+        fins.set(at,{face:face.index,loop:loop.index,surface});
+        const v=fin.values;
+        if(v.edge!==0){
+          const e=typed(v.edge,16,'FIN edge');
+          if(e.values.owner!==body.index)fail('EDGE '+e.index+' belongs to a different BODY');
+        }
+        if(v.vertex!==0){
+          const x=typed(v.vertex,18,'FIN vertex');
+          if(x.values.owner!==body.index)fail('VERTEX '+x.index+' belongs to a different BODY');
+        }
+        if(v.curve!==0){
+          let c=m.get(v.curve);
+          const seen=new Set();
+          while(c?.type===133){
+            if(seen.has(c.index))fail('FIN '+at+' has a cyclic trim basis');
+            seen.add(c.index);c=m.get(c.values.basis_curve);
+          }
+          if(!c)fail('FIN '+at+' has a missing trim curve');
+          if(c.type===137&&c.values.surface!==surface)fail('FIN '+at+' trim does not use its actual FACE surface '+surface);
+        }
+        at=v.forward;
+      }while(at!==loop.values.fin);
+    });
+  }
+  if(visitedLoops.size!==all(15).length||fins.size!==all(17).length)
+    fail('owned FACE loops do not reach every LOOP and FIN');
+  let sharedCarriers=0;
+  for(const [id,uses] of groups){
+    const head=m.get(id).values.owner;
+    if(!uses.has(head))fail('surface '+id+' owner is not a FACE using it');
+    if(uses.size===1){
+      const v=m.get(head).values;
+      if(v.next_on_surface!==0||v.previous_on_surface!==0)
+        fail('surface '+id+' singleton has nonnull FACE sharing links');
+      continue;
+    }
+    const walked=new Set();
+    let at=head;
+    do{
+      if(!uses.has(at)||walked.has(at))fail('surface '+id+' has a foreign or short FACE ring');
+      walked.add(at);
+      const next=m.get(at).values.next_on_surface;
+      if(!uses.has(next)||m.get(next).values.previous_on_surface!==at)
+        fail('surface '+id+' has nonreciprocal FACE sharing links');
+      at=next;
+    }while(at!==head);
+    if(walked.size!==uses.size)fail('surface '+id+' FACE ring does not cover its complete roster');
+    sharedCarriers++;
+  }
+  return {body:body.index,faces:faces.length,loops:visitedLoops.size,
+    sharedCarriers,singleCarriers:groups.size-sharedCarriers,fins};
+}
+
+
+return {topology,census,verifyNativeOwnership};
 });
