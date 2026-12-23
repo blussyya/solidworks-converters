@@ -447,6 +447,88 @@ function rectangularArchive(q){
   return {body:B.index,atom,member,faces:faces.length};
 }
 
+/* EXP2464/2473: count and bound each named entry before reading its
+ * exclusion flag. A continuation or a missing member is not an exclusion. */
+function excludedLocalBodies(b,codec,options){
+  const need=(ok,why)=>strictCheck(ok,'ordinary BODY and LocalBodies both present: '+why);
+  const count=u32(b,0),rows=[];
+  need(count>0&&count<=Math.floor((b.length-4)/44),'invalid named entry count');
+  let at=4;
+  for(let ordinal=0;ordinal<count;ordinal++){
+    need(at+4<=b.length&&b[at]===255&&b[at+1]===254&&b[at+2]===255&&
+      b[at+3]>0&&b[at+3]<255,'unsupported LocalBodies entry name');
+    const endName=at+4+2*b[at+3],frames=[];
+    for(const width of [10,18]){
+      const p=endName+width,w=p-10;
+      if(p+28>b.length||b[w+4]||b[w+9]||!isGuid(b,p+4))continue;
+      const size=u32(b,p)+4;
+      if(size<36||size>b.length-p||u32(b,w+5)!==size+1)continue;
+      if(width===18&&u32(b,endName+4)!==1)continue;
+      frames.push({start:p,end:p+size,flag:u32(b,w)});
+    }
+    need(frames.length===1,'unbounded or ambiguous LocalBodies frame');
+    const {start,end,flag}=frames[0],f=sections(b.subarray(0,end),start,codec,options);
+    need(!f.error&&f.out.length===1&&f.out[0].kind==='plain','invalid named frame');
+    const raw=f.out[0].body,q=parse(raw,true,options);
+    need(complete(q),'incomplete archive transmit');
+    const by=new Map(q.nodes.map(n=>[n.index,n])),bodies=q.nodes.filter(n=>n.name==='BODY');
+    need(bodies.length===1&&!q.nodes.some(n=>n.name==='WORLD'),'expected one archived BODY');
+    const body=bodies[0],faces=q.nodes.filter(n=>n.name==='FACE');
+    need(!body.values.owner&&!body.values.child&&!body.values.ref_instance&&faces.length>0&&
+      ![body.values.next,body.values.previous].some(i=>i&&by.has(i)),'invalid archived BODY root');
+    need(q.unresolved.every(u=>{
+      const n=by.get(u.from);
+      return n?.name==='ATTRIB_DEF'&&u.field==='next'||n===body&&['next','previous'].includes(u.field);
+    }),'unresolved archive geometry or ownership');
+    const chain=(i,name,next,prev,visit)=>{
+      const seen=new Set();let prior=0;
+      while(i){
+        const n=by.get(i);
+        need(!seen.has(i)&&n?.name===name&&(!prev||n.values[prev]===prior),'invalid archive '+name+' ownership chain');
+        seen.add(i);visit(n);prior=i;i=n.values[next];
+      }
+      return seen;
+    };
+    const shells=new Set(),back=new Set(),front=new Set();
+    const regions=chain(body.values.region,'REGION','next','previous',r=>{
+      need(r.values.body===body.index,'foreign archive REGION owner');
+      chain(r.values.shell,'SHELL','next',null,s=>{
+        need(!shells.has(s.index)&&s.values.region===r.index&&
+          (s.values.body===0||s.values.body===body.index),'foreign archive SHELL owner');
+        shells.add(s.index);
+        for(const [head,next,prev,side,seen] of [
+          ['face','next','previous','shell',back],
+          ['front_face','next_front','previous_front','front_shell',front]]){
+          chain(s.values[head],'FACE',next,prev,n=>{
+            need(!seen.has(n.index)&&n.values[side]===s.index,'foreign archive FACE ownership');
+            seen.add(n.index);
+          });
+        }
+      });
+    });
+    need(shells.has(body.values.shell)&&back.size===faces.length&&front.size===faces.length&&
+      q.nodes.every(n=>(n.name!=='SHELL'||shells.has(n.index))&&(n.name!=='REGION'||regions.has(n.index))),
+      'incomplete archive region or FACE ownership');
+    const marks=q.nodes.filter(n=>{
+      const d=by.get(n.values.definition),id=by.get(d?.values.identifier);
+      return n.name==='ATTRIBUTE'&&n.values.owner===body.index&&d?.name==='ATTRIB_DEF'&&
+        id?.name==='ATT_DEF_ID'&&id.values.string==='BODY_IN_LIGHTWEIGHT_PERM';
+    });
+    need(marks.length===1,'missing or repeated archive membership');
+    const ints=marks[0].values.fields.map(i=>by.get(i)).filter(n=>n?.name==='INT_VALUES'),v=ints[0];
+    const span=q.spans.find(s=>s.node===v?.index&&s.label==='INT_VALUES.values');
+    need(ints.length===1&&v.values.values.length===1&&span?.kind==='d'&&span.end-span.start===4,
+      'archive membership is not one signed int32');
+    const member=new DataView(raw.buffer,raw.byteOffset,raw.byteLength)
+      .getInt32(span.start,q.header.littleEndian);
+    need(member===0&&v.values.values[0]===member&&flag===1,'archive BODY is not an explicit nonmember');
+    rows.push({section:ordinal,offset:start,body:body.index,member});
+    at=end;
+  }
+  need(at===b.length,'unconsumed LocalBodies bytes');
+  return rows;
+}
+
 function assembleStrict(all,name,codec,options){
   const stream=all[name],w=sections(stream,0,codec,options);
   strictCheck(!w.error&&w.out[0]?.kind==='partition'&&w.out.filter(r=>r.kind==='partition').length===1,'invalid ordinary partition chain');
@@ -459,13 +541,13 @@ function assembleStrict(all,name,codec,options){
     new RegExp('(?:^|/)'+cfg+'-Body$','i').test(k)));
   strictCheck(!competitors.length,'competing local BODY source');
   if(parsed.nodes.some(n=>n.name==='BODY'||n.name==='FACE')){
-    strictCheck(!local,'ordinary BODY and LocalBodies both present');
     const body=parsed.nodes.filter(n=>n.name==='BODY');
     strictCheck(body.length===1&&body[0].values.body_type===1&&parsed.nodes.some(n=>n.name==='FACE'),'expected one ordinary solid BODY');
     strictCheck(!parsed.unresolved.length,'unresolved ordinary pointer');
     const member=ownAttribute(parsed,new Map(parsed.nodes.map(n=>[n.index,n])),body[0],'BODY_IN_LIGHTWEIGHT_PERM');
     strictCheck(member===1,'ordinary BODY is not an active member');
-    return {parsed,source:name,kind:'partition',sourceProof:{body:body[0].index,member,section:0}};
+    const excludedLocalFrames=local?excludedLocalBodies(local,codec,options):null;
+    return {parsed,source:name,kind:'partition',sourceProof:{body:body[0].index,member,section:0,...(excludedLocalFrames?{excludedLocalFrames}:{})}};
   }
   strictCheck(local&&history.length===1&&history[0].kind==='deltas','no checked same-configuration archive route');
   checkEmptyHistory(head.body,parsed,history[0].body);

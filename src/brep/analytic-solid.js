@@ -172,8 +172,10 @@ function verifyAnalyticSolid(parsed){
       need(polygons.length<=1,'multiple polygon loops are outside the analytic check');
       if(polygons.length){
         need(rings.every(r=>r.dir===-dir),'polygon hole winding');
+      }else if(rings.length===1){
+        need(rings[0].dir===dir,'disk cap winding');
       }else{
-        need(rings.length===2,'expected an annular face');
+        need(rings.length===2,'expected a disk or annular face');
         rings.sort((a,b)=>a.r<b.r?-1:a.r>b.r?1:0);
         const [inner,outer]=rings;
         need(eq(inner.c,outer.c)&&inner.r<outer.r&&outer.dir===dir&&inner.dir===-dir,'annulus not nested and outward');
@@ -229,6 +231,14 @@ function verifyAnalyticSolid(parsed){
     need(sides.size===6,'rectangular solid repeats a side');
     a=6n*axes.reduce((p,[lo,hi])=>p*(hi-lo),1n);
     kind='rectangular-solid';
+  }else if(!poly.length&&walls.length===1){
+    const [wall]=walls;
+    need(ann.length===2&&wall.m===1n,'expected two disk caps on one outward cylinder');
+    const [lo,hi]=ann.slice().sort((a,b)=>Number(sign(a.h-b.h)));
+    caps(lo,hi);
+    // The disk caps own exactly the two complete rim levels.
+    ringSet(lo,[wall.lo]);ringSet(hi,[wall.hi]);
+    bpi=6n*wallVolume(wall);kind='cylinder';
   }else if(!poly.length){
     need(walls.length===2&&ann.length===2,'expected a two-wall tube with annular caps');
     walls.sort((a,b)=>Number(a.m-b.m));

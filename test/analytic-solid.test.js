@@ -115,6 +115,21 @@ test('literal translated annular tube retains its finite limits',()=>{
   assert.equal(numeric(r.volume.sixB),1260);
   assert.equal(r.volume.estimateM3,210*Math.PI);
 });
+test('literal disk caps bound one complete cylinder',()=>{
+  const {ring,surface,finish}=source(),lo=[3,1,-6],hi=[3,1,4],r=5;
+  surface('PLANE',hi,1,[ring(hi,r,1)]);
+  surface('CYLINDER',hi,1,[ring(hi,r,-1),ring(lo,r,1)],undefined,undefined,r);
+  surface('PLANE',lo,-1,[ring(lo,r,-1)]);
+  const parsed=finish(),result=cert(parsed);
+  assert.deepEqual([result.kind,result.faces,result.loops,result.edges,result.vertices],['cylinder',3,4,2,0]);
+  assert.equal(numeric(result.volume.sixA),0);
+  assert.equal(numeric(result.volume.sixB),1500);
+  const wrongSense=structuredClone(parsed);
+  wrongSense.nodes.find(n=>n.name==='FACE').values.sense='-';
+  assert.throws(()=>cert(wrongSense),/disk cap winding/);
+  parsed.nodes.find(n=>n.name==='PLANE').values.pvec[2]+=Number.EPSILON*4;
+  assert.throws(()=>cert(parsed),/CIRCLE misses its support/);
+});
 test('literal caps retain disjoint stepped and unstepped bores',()=>{
   const r=cert(plate());
   assert.deepEqual([r.kind,r.faces,r.loops,r.edges,r.vertices],['bored-prism',10,18,18,8]);
@@ -193,3 +208,35 @@ test('strict rectangular source refuses a one-ulp off-plane vertex',()=>{
   p.values.pvec[0]+=2**-60;
   assert.throws(()=>verifyAnalyticSolid(parsed),/LINE misses its finite trim or support/);
 });
+
+// The external inputs are pinned by content; the verifier does not use these fixture names.
+const diskFixtures=process.env.SLDPRT_DISK_CAP_FIXTURES;
+const disks=[
+  ['0ae227649f341faa38931e77574733ff4b320d50a3f308043c518fd4f67617eb',0,0.015875,0.2032],
+  ['629adcec128634e717fe6408dcd368cec0c272e7e70e4c09acf12b298f9a3e2c',4,0.0045,0.012],
+];
+for(const [digest,config,radius,height] of disks)test(
+  digest.slice(0,8)+' writes analytic STEP with both literal disk caps',{skip:!diskFixtures},()=>{
+    const f=fs.readFileSync(path.join(diskFixtures,digest+'.sldprt'));assert.equal(hash(f),digest);
+    const ranges=S.container.modern.readDirectory(f).filter(e=>/displaylist/i.test(e.name));
+    assert(ranges.length>0);
+    const zlib=require('node:zlib'),inflate=zlib.inflateRawSync;
+    zlib.inflateRawSync=(b,...args)=>{
+      assert(!ranges.some(e=>b.buffer===f.buffer&&b.byteOffset<f.byteOffset+e.dataStart+e.compSize&&
+        b.byteOffset+b.byteLength>f.byteOffset+e.dataStart),'DisplayList stream inflated');
+      return inflate(b,...args);
+    };
+    const saved=S.display.parseSLDPRT;
+    S.display.parseSLDPRT=()=>{throw Error('display parser called');};
+    try{
+      const {text,report}=S.toSTEP(f,{strictNative:true});
+      const {certificate,configuration}=report.native;
+      assert.equal(configuration.name,`Contents/Config-${config}-Partition`);
+      assert.equal(certificate.kind,'cylinder');
+      assert.deepEqual([certificate.faces,certificate.loops,certificate.edges,certificate.vertices],[3,4,2,0]);
+      assert.equal(report.fittedCurves+report.fittedSurfaces+report.tolerantEdges+report.pcurveEdges,0);
+      const expected=Math.PI*radius**2*height;
+      assert(Math.abs(certificate.volume.estimateM3-expected)<=expected*8*Number.EPSILON);
+      assert.match(text,/CYLINDRICAL_SURFACE/);
+    }finally{S.display.parseSLDPRT=saved;zlib.inflateRawSync=inflate;}
+  });
