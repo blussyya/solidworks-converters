@@ -39,14 +39,16 @@
     const zlib=require('zlib'),MAX=128*1024*1024;
     module.exports=factory(require('../container/modern'),require('../container/ole'),require('./xt'),
       {inflateRaw:b=>zlib.inflateRawSync(b,{maxOutputLength:MAX}),inflate:b=>zlib.inflateSync(b,{maxOutputLength:MAX})},
-      require('../container/blast'),()=>require('./select'));
+      require('../container/blast'),()=>require('./select'),q=>require('../brep/analytic-solid').verifyAnalyticSolid(q));
   }else root.SLDPRTPartition=factory(root.SLDPRTModern,root.SLDPRTOLE,root.SLDPRTXT,root.SLDPRTInflate,root.SLDPRTBlast,()=>root.SLDPRTSelect);
-})(typeof self!=='undefined'?self:this,function(modern,OLE,xt,defaultCodec,Blast,selector){
+})(typeof self!=='undefined'?self:this,function(modern,OLE,xt,defaultCodec,Blast,selector,certifyAnalytic){
 'use strict';
 const {parse}=xt;
 const MAX=128*1024*1024;
 const GUID=new Uint8Array([0x23,0x1d,0xd5,0x71,0xda,0x81,0x48,0xa2,0xa8,0x58,0x98,0xb2,0x1b,0x89,0xef,0x99]);
 const GUID_HEX='231dd571da8148a2a85898b21b89ef99';
+const nativeNames=Symbol('native source names');
+const isGhost=name=>/(?:^|\/)(?:Config-\d+-)?GhostPartition$/i.test(name);
 const u8=b=>b instanceof Uint8Array?b:new Uint8Array(b);
 const u32=(b,at)=>(b[at]|b[at+1]<<8|b[at+2]<<16|b[at+3]<<24)>>>0;
 const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
@@ -79,6 +81,7 @@ function strictStreams(raw,codec){
   const entries=ole?ole.entries.filter(e=>e.type===2):modern.readDirectory(raw);
   if(!entries)throw Error('strict native source: no readable stream directory');
   const result=Object.create(null),seen=new Set();
+  Object.defineProperty(result,nativeNames,{value:entries.map(e=>e.name)});
   for(const e of entries){
     if(!/^(?:Contents\/)?(?:CMgrHdr2|Header2|ModelStamps|Config-\d+-(?:Partition|ModelHeader|Body))$/i.test(e.name)&&
        !/(?:^|\/)LocalBodies$/i.test(e.name))continue;
@@ -276,41 +279,67 @@ function assemble(all,name,codec,options){
 function strictCheck(ok,why){if(!ok)throw Error('strict native archive: '+why);}
 function complete(q){return !q.error&&q.terminated&&q.total===q.consumed;}
 
-/* Only the one empty WORLD replacement variant verified in EXP2356. */
+/* EXP2356 and EXP2500 store an empty WORLD and at most two WORLD replacements. */
 function checkEmptyHistory(head,q,delta){
-  const [world]=q.nodes;
-  strictCheck(complete(q)&&q.nodes.length===1&&world.name==='WORLD'&&!world.pointers.length,'primary is not an empty WORLD');
-  const r=new xt.Reader(delta,true),h=r.header(),word=()=>r.num('d'),node=()=>r.num('n');
-  const eq=(got,want)=>strictCheck(got===want,'unsupported or nonempty history stage');
+  const [world]=q.nodes,[decl]=q.edits,v=world?.values;
+  strictCheck(complete(q)&&!q.header.littleEndian&&q.nodes.length===1&&q.edits.length===1&&
+    world.name==='WORLD'&&world.index===1&&v.body===0&&!world.pointers.length&&
+    decl.fields.some(f=>f.name==='body'&&f.kind==='p'&&f.count===1),
+    'primary is not an empty WORLD');
+  const r=new xt.Reader(delta,true),h=r.header(),word=()=>r.num('d'),node=()=>r.num('n'),ptr=()=>r.ptr();
+  const need=ok=>strictCheck(ok,'unsupported or nonempty history stage');
+  const eq=(a,b)=>need(a===b),stop=()=>{eq(node(),1);eq(node(),1);};
   eq(h.schema,q.header.schema);eq(h.littleEndian,false);
-  eq(node(),3);eq(r.byte(),255);eq(r.ptr(),world.values.highest_id);
-  const stage=r.ptr();
-  eq(word(),world.values.current_id);
-  eq(node(),4);eq(r.byte(),255);eq(r.ptr(),stage);
-  const next=r.ptr();strictCheck(stage>0&&next>0&&stage!==next,'invalid history links');
-  for(let i=0;i<3;i++)eq(r.ptr(),0);
-  // Header words before the fork marker. The last is not a geometry pointer.
-  for(let i=0;i<3;i++)eq(word(),0);
-  word();eq(r.byte(),0);eq(word(),world.values.current_id);
-  eq(node(),1);eq(node(),1); // No insertions.
-  eq(node(),1);eq(word(),world.index); // No removals.
-  eq(node(),world.type);
-  const [decl]=q.edits;
-  const layout=head.subarray(decl.start,decl.end);
-  for(const byte of layout)eq(r.byte(),byte);
-  eq(r.ptr(),world.index);
-  for(const f of decl.fields){
-    eq(f.count,1);
-    const v=r.value(f.kind);
-    if(f.kind==='p'){eq(v,0);eq(r.byte(),1);}
-    else if(!['alive','highest_id','current_id'].includes(f.name))eq(v,world.values[f.name]);
+  eq(node(),3);eq(r.byte(),255);
+  // The root token is 2 in these layouts, independent of WORLD.highest_id.
+  const root=ptr();eq(root,2);
+  const first=ptr(),rootWord=word();eq(rootWord,v.current_id);
+  const layout=head.subarray(decl.start,decl.end),stages=new Map();
+  let declared=false,replacements=0;
+  while(delta.length-r.p>4){
+    need(stages.size<3);eq(node(),4);
+    if(!stages.size)eq(r.byte(),255);
+    const id=ptr(),to=ptr(),prev=ptr();
+    need(id>root&&!stages.has(id));
+    if(!stages.size)eq(id,first);
+    eq(ptr(),0);eq(ptr(),0); // No fork links.
+    for(let i=0;i<3;i++)eq(word(),0);
+    const serial=word();need(Number.isInteger(serial)&&serial>=0);
+    eq(r.byte(),0);
+    const stamp=word();need(Number.isInteger(stamp)&&stamp>=0);
+    if(!to){eq(serial,0);eq(stamp,1);}
+    else {
+      if(!replacements)eq(stamp,v.current_id);
+      need(++replacements<=2);
+      stop();             // Empty insertion list.
+      eq(node(),1);eq(word(),world.index); // Empty removal list.
+      eq(node(),world.type);
+      if(!declared){for(const byte of layout)eq(r.byte(),byte);declared=true;}
+      eq(ptr(),world.index);
+      for(const f of decl.fields){
+        eq(f.count,1);
+        const value=r.value(f.kind);
+        if(f.kind==='p'){eq(value,0);eq(r.byte(),1);}
+        else if(!['alive','highest_id','current_id'].includes(f.name))eq(value,v[f.name]);
+      }
+      stop();
+    }
+    stages.set(id,{to,prev});
   }
-  eq(node(),1);eq(node(),1);
-  eq(node(),4);eq(r.ptr(),next);eq(r.ptr(),0);eq(r.ptr(),stage);
-  eq(r.ptr(),0);eq(r.ptr(),0);
-  for(let i=0;i<4;i++)eq(word(),0);
-  eq(r.byte(),0);eq(word(),1);eq(node(),1);eq(node(),1);
-  eq(r.p,delta.length);
+  stop();eq(r.p,delta.length);
+  need(replacements>=1&&stages.size===replacements+1);
+  // Keep the EXP2356 single-stage check as written; the two-stage layout differs.
+  if(replacements===1)eq(root,v.highest_id);
+  else {eq(first,root+1);eq(v.current_id,v.highest_id);eq(rootWord,v.highest_id);}
+  let id=first,prev=0;
+  const seen=new Set();
+  while(id){
+    const stage=stages.get(id);
+    need(stage&&!seen.has(id)&&stage.prev===prev);
+    seen.add(id);prev=id;id=stage.to;
+  }
+  eq(seen.size,stages.size);
+  return replacements;
 }
 
 function localFrame(b,codec,options){
@@ -321,9 +350,9 @@ function localFrame(b,codec,options){
     u32(b,nameEnd+13)===b.length-p+1&&b[p-1]===0&&isGuid(b,p+4),'LocalBodies wrapper has unsupported lengths or flags');
   const f=sections(b,p,codec,options);
   strictCheck(!f.error&&f.out.length===1&&f.out[0].kind==='plain','LocalBodies does not contain one complete plain frame');
-  return f.out[0];
+  return {...f.out[0],exclusion:u32(b,p-10),reserved:b[p-6]};
 }
-function ownAttribute(q,by,body,name){
+function ownAttribute(q,by,body,name,typed=false){
   const values=[];
   for(const n of q.nodes){
     if(n.name!=='ATTRIBUTE'||n.values.owner!==body.index)continue;
@@ -331,20 +360,19 @@ function ownAttribute(q,by,body,name){
     if(d?.name!=='ATTRIB_DEF'||label!==name)continue;
     const fields=n.values.fields.map(i=>by.get(i)).filter(x=>x?.name==='INT_VALUES');
     strictCheck(fields.length===1&&fields[0].values.values.length===1,'invalid BODY '+name);
+    if(typed){
+      const span=q.spans.find(s=>s.node===fields[0].index&&s.label==='INT_VALUES.values');
+      strictCheck(span?.kind==='d'&&span.end-span.start===4,'invalid signed int32 BODY '+name);
+    }
     values.push(fields[0].values.values[0]);
   }
   strictCheck(values.length===1,'expected one BODY '+name);
   return values[0];
 }
 
-/* EXP2356/2372 prove the rectangular planar case. In particular, a closed graph
- * does not establish incidence, and a BODY resolution is not a local tolerance. */
-function rectangularArchive(q){
+function archiveRoot(q){
   strictCheck(complete(q)&&!q.header.littleEndian,'incomplete frame');
   const ids=new Map(q.nodes.map(n=>[n.index,n]));
-  const types=new Set(('BODY REGION SHELL FACE LOOP FIN EDGE VERTEX PLANE LINE POINT '+
-    'ATTRIBUTE ATTRIB_DEF ATT_DEF_ID INT_VALUES REAL_VALUES CHAR_VALUES UNICODE_VALUES LIST POINTER_LIS_BLOCK').split(' '));
-  strictCheck(q.nodes.every(n=>types.has(n.name)),'unsupported records in the rectangular archive');
   strictCheck(q.unresolved.every(u=>{
     const n=ids.get(u.from)?.name;
     return n==='ATTRIB_DEF'&&u.field==='next'||n==='BODY'&&['next','previous'].includes(u.field);
@@ -354,9 +382,23 @@ function rectangularArchive(q){
   strictCheck(B?.values.body_type===1&&!more.length&&!of('WORLD').length&&
     !B.values.owner&&!B.values.child&&!B.values.ref_instance&&!B.values.surface&&!B.values.curve&&!B.values.point&&
     ![B.values.next,B.values.previous].some(i=>i&&ids.has(i)),'expected one owned solid BODY');
-  const member=ownAttribute(q,ids,B,'BODY_IN_LIGHTWEIGHT_PERM');
-  const atom=ownAttribute(q,ids,B,'ATOM_ID_2001');
+  return {B,ids,of};
+}
+function archiveMembers(q,ids,B,typed){
+  const member=ownAttribute(q,ids,B,'BODY_IN_LIGHTWEIGHT_PERM',typed);
+  const atom=ownAttribute(q,ids,B,'ATOM_ID_2001',typed);
   strictCheck(member===1&&Number.isSafeInteger(atom)&&atom>0,'missing BODY membership or atom identity');
+  return {member,atom};
+}
+
+
+/* EXP2356/2372 prove the rectangular planar case. In particular, a closed graph
+ * does not establish incidence, and a BODY resolution is not a local tolerance. */
+function rectangularArchive(q){
+  const types=new Set(('BODY REGION SHELL FACE LOOP FIN EDGE VERTEX PLANE LINE POINT '+
+    'ATTRIBUTE ATTRIB_DEF ATT_DEF_ID INT_VALUES REAL_VALUES CHAR_VALUES UNICODE_VALUES LIST POINTER_LIS_BLOCK').split(' '));
+  strictCheck(q.nodes.every(n=>types.has(n.name)),'unsupported records in the rectangular archive');
+  const {B,ids,of}=archiveRoot(q),{member,atom}=archiveMembers(q,ids,B);
   const same=(a,b)=>a.length===b.length&&new Set(a).size===a.length&&a.every(x=>b.includes(x));
   const get=(id,name)=>{const n=ids.get(id);strictCheck(n?.name===name,'expected '+name+' '+id);return n;};
   const list=(id,name,next='next',prev=null)=>{
@@ -445,6 +487,41 @@ function rectangularArchive(q){
     strictCheck(same(owned,seen)&&(!id||id===ids.get(v).values.fin),'incomplete vertex ring');
   }
   return {body:B.index,atom,member,faces:faces.length};
+}
+
+/* EXP2500: two annular caps, two cylinders and their four complete rims. */
+function tubeArchive(q,exclusion,reserved){
+  strictCheck(exclusion===0,'named LocalBodies entry is excluded');
+  strictCheck(reserved===0,'unsupported tube LocalBodies wrapper byte');
+  const {B,ids,of}=archiveRoot(q),{member,atom}=archiveMembers(q,ids,B,true);
+  const roster=new Map([[12,1],[13,2],[14,4],[15,8],[16,4],[17,8],[19,2],[31,4],[50,2],[51,2]]);
+  const metadata=new Set([70,74,79,80,81,82,83,84,98]);
+  const counts=new Map();
+  for(const n of q.nodes){
+    strictCheck(roster.has(n.type)||metadata.has(n.type),'unsupported records in the tube archive');
+    counts.set(n.type,(counts.get(n.type)||0)+1);
+  }
+  strictCheck([...roster].every(([t,count])=>counts.get(t)===count),'incomplete tube roster');
+  for(const k of ['mesh','polyline','lattice','boundary_mesh','boundary_polyline','boundary_lattice','boundary_point','vertex',
+    'previous','key','index_map','node_id_index_map','schema_embedding_map','mesh_offset_data'])
+    strictCheck(B.values[k]===0,'unexpected tube BODY '+k);
+  strictCheck(of('SHELL').every(n=>n.values.edge===0&&n.values.vertex===0),'free geometry in tube shell');
+  strictCheck(of('REGION').every(n=>n.values.frame===0&&n.values.owner===0),'unexpected tube REGION frame or owner');
+  strictCheck(of('FIN').every(n=>n.values.vertex===0&&n.values.next_at_vx===0),'unexpected tube FIN vertex link');
+  strictCheck(of('EDGE').every(n=>n.values.next_on_curve===0&&n.values.previous_on_curve===0),'unexpected tube EDGE curve link');
+  for(const [key,uses,types,want] of [['surface','FACE',[50,51],4],['curve','EDGE',[31],4]]){
+    let id=B.values['boundary_'+key],prev=0;
+    const seen=new Set();
+    while(id){
+      const n=ids.get(id),v=n?.values,owner=ids.get(v?.owner);
+      strictCheck(!seen.has(id)&&types.includes(n?.type)&&v.previous===prev&&v.geometric_owner===0&&
+        owner?.name===uses&&owner.values[key]===id,'invalid tube '+key+' ownership');
+      seen.add(id);prev=id;id=v.next;
+    }
+    strictCheck(seen.size===want,'incomplete tube '+key+' roster');
+  }
+  strictCheck(certifyAnalytic&&certifyAnalytic(q).kind==='tube','expected a certified tube');
+  return {body:B.index,atom,member,faces:of('FACE').length};
 }
 
 /* EXP2464/2473: count and bound each named entry before reading its
@@ -550,12 +627,19 @@ function assembleStrict(all,name,codec,options){
     return {parsed,source:name,kind:'partition',sourceProof:{body:body[0].index,member,section:0,...(excludedLocalFrames?{excludedLocalFrames}:{})}};
   }
   strictCheck(local&&history.length===1&&history[0].kind==='deltas','no checked same-configuration archive route');
-  checkEmptyHistory(head.body,parsed,history[0].body);
+  const checkedEmptyHistoryStages=checkEmptyHistory(head.body,parsed,history[0].body);
+  if(checkedEmptyHistoryStages===2){
+    const names=all[nativeNames]||Object.keys(all);
+    strictCheck(!names.some(isGhost),'competing GhostPartition name');
+    strictCheck(names.filter(k=>/(?:^|\/)Config-\d+-Partition$/i.test(k)).length===1&&
+      names.filter(k=>/(?:^|\/)LocalBodies$/i.test(k)).length===1&&
+      !names.some(k=>/(?:^|\/)Config-\d+-Body$/i.test(k)),'competing tube native source scope');
+  }
   const frame=localFrame(local,codec,options),body=parse(frame.body,true,options);
   strictCheck(body.header?.schema===parsed.header.schema,'archive schema differs from ordinary schema');
-  const proof=rectangularArchive(body);
+  const proof=checkedEmptyHistoryStages===1?rectangularArchive(body):tubeArchive(body,frame.exclusion,frame.reserved);
   return {parsed:body,source:localName,kind:'archive local',sourceProof:{...proof,section:0,offset:frame.start,
-    emptyPrimary:name,checkedEmptyHistoryStages:1,unresolvedNonGeometryPointers:body.unresolved.length}};
+    emptyPrimary:name,checkedEmptyHistoryStages,unresolvedNonGeometryPointers:body.unresolved.length}};
 }
 
 /* Without ModelHeaders the lowest ID was the only rule, and it is wrong in 118a3cb0 (56 mm) and

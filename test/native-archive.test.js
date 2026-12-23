@@ -130,3 +130,117 @@ test('strict ordinary source refuses a hidden member',()=>{
   bytes.writeInt32BE(0,s.start);
   assert.throws(()=>guarded({...all,[partition]:Buffer.concat([pack(bytes),...rest.map(x=>pack(x.body))])}),/ordinary BODY is not an active member/);
 });
+
+test('strict archive certifies two tubes after both empty WORLD replacements',needsCorpus,()=>{
+  for(const [id,volume] of [['346a04bc',9.597565556716826],['766ad273',15.22101640664256]]){
+    const raw=original(id),opts={strictNative:true,timestamp:'2000-01-01T00:00:00'};
+    const r=S.readBrep(raw,opts);
+    assert.equal(r.configuration.by,'flag-and-header');
+    assert.equal(r.kind,'archive local');
+    assert.deepEqual([r.sourceProof.member,r.sourceProof.checkedEmptyHistoryStages,r.sourceProof.faces],[1,2,4]);
+    assert.equal(r.parsed.unresolved.length,r.sourceProof.unresolvedNonGeometryPointers);
+    assert.deepEqual([r.ownership.faces,r.ownership.loops,r.ownership.fins],[4,8,8]);
+    const step=S.toSTEP(raw,opts);
+    assert.equal(step.report.native.certificate.kind,'tube');
+    assert.deepEqual([step.report.bodies,step.report.exactEdges,step.report.fittedCurves,step.report.fittedSurfaces],[1,4,0,0]);
+    assert.ok(Math.abs(S.volume(raw,opts).volume*1e9-volume)<1e-12);
+    assert.equal(step.text,S.toSTEP(raw,{timestamp:opts.timestamp}).text);
+    assert.deepEqual(S.toSTL(raw,opts),S.toSTL(raw));
+  }
+});
+
+test('strict tube archive refuses unresolved or competing source evidence',needsCorpus,()=>{
+  const all=P.streams(original('346a04bc')),[h,d]=P.sections(all[partition],0).out;
+  // EXP2500: these offsets belong to the pinned test history, not the source selector.
+  const cases=[
+    ['root',102,4],['fork link',119,7],['dangling stage',115,123],['insertion',144,12],
+    ['non-WORLD replacement',154,12],['first BODY pointer',318,4],
+    ['second BODY pointer',460,4],['wrong previous stage',413,5],['cycle',411,4],
+  ];
+  const check=b=>guarded({...all,[partition]:Buffer.concat([pack(h.body),pack(b)])});
+  for(const [label,offset,value] of cases){
+    const b=Buffer.from(d.body);b.writeUInt16BE(value,offset);
+    assert.throws(()=>check(b),/unsupported or nonempty history/,label);
+  }
+  const primary=Buffer.from(h.body),parsed=S.parasolid.xt.parse(primary,true);
+  const world=parsed.nodes.find(n=>n.name==='WORLD'),highest=field(parsed,world,'highest_id');
+  assert.equal(world.values.current_id,world.values.highest_id);
+  assert.equal(highest.end-highest.start,4);
+  primary.writeInt32BE(world.values.highest_id+1,highest.start);
+  assert.throws(()=>guarded({...all,[partition]:Buffer.concat([pack(primary),pack(d.body)])}),/history/);
+  const shifted=Buffer.from(d.body);
+  // Keep the stage roster linked, but move allocated stage 3 to address 6.
+  for(const offset of [104,113,413]){assert.equal(shifted.readUInt16BE(offset),4);shifted.writeUInt16BE(7,offset);}
+  assert.throws(()=>check(shifted),/history/);
+  assert.throws(()=>check(d.body.subarray(0,-1)),/history|truncated/);
+  assert.throws(()=>check(Buffer.concat([d.body,d.body.subarray(-4)])),/history/);
+  const excluded=Buffer.from(all[local]),start=excluded.indexOf(Buffer.from(P.GUID))-4;
+  assert.equal(excluded.readUInt32LE(start-10),0);excluded.writeUInt32LE(1,start-10);
+  assert.throws(()=>guarded({...all,[local]:excluded}),/named LocalBodies entry is excluded/);
+  const reserved=Buffer.from(all[local]);assert.equal(reserved[start-6],0);reserved[start-6]=1;
+  assert.throws(()=>guarded({...all,[local]:reserved}),/tube LocalBodies wrapper byte/);
+  assert.throws(()=>guarded({...all,'Contents/Config-0-GhostPartition':all[partition]}),/competing GhostPartition/);
+  for(const name of ['Contents/Config-1-Partition','Config-1-FeatureBodies/LocalBodies','Contents/Config-1-Body'])
+    assert.throws(()=>guarded({...all,[name]:all[partition]}),/competing tube native source scope/,name);
+  assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+    const body=q.nodes.find(n=>n.name==='BODY'),s=field(q,body,'previous');
+    assert.equal(s.end-s.start,2);assert.equal(b.readUInt16BE(s.start),1);
+    b.writeUInt16BE(30000,s.start);
+  })),/unexpected tube BODY previous/);
+  assert.throws(()=>guarded({...all,LocalBodies:all[local]}),/competing local/);
+  for(const key of ['key','index_map','node_id_index_map','schema_embedding_map','mesh_offset_data']){
+    assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+      const body=q.nodes.find(n=>n.name==='BODY'),shell=q.nodes.find(n=>n.name==='SHELL'),s=field(q,body,key);
+      assert.equal(s.end-s.start,2);assert.equal(b.readUInt16BE(s.start),1);
+      b.writeUInt16BE(shell.index+1,s.start);
+    })),/unexpected tube BODY/,key);
+  }
+  for(const key of ['frame','owner'])for(const i of [0,1]){
+    assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+      const body=q.nodes.find(n=>n.name==='BODY'),region=q.nodes.filter(n=>n.name==='REGION')[i],s=field(q,region,key);
+      assert.equal(s.end-s.start,2);assert.equal(b.readUInt16BE(s.start),1);
+      b.writeUInt16BE(body.index+1,s.start);
+    })),/unexpected tube REGION/,key);
+  }
+  for(const [kind,key,message] of [
+    ['FIN','vertex',/unexpected tube FIN vertex link/],
+    ['FIN','next_at_vx',/unexpected tube FIN vertex link/],
+    ['EDGE','next_on_curve',/unexpected tube EDGE curve link/],
+    ['EDGE','previous_on_curve',/unexpected tube EDGE curve link/],
+  ]){
+    assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+      const [n,other]=q.nodes.filter(n=>n.name===kind),s=field(q,n,key);
+      assert.equal(s.end-s.start,2);assert.equal(b.readUInt16BE(s.start),1);
+      b.writeUInt16BE(other.index+1,s.start);
+    })),message,key);
+  }
+  assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+    const n=q.nodes.find(n=>n.name==='EDGE'),s=field(q,n,'curve');
+    b.writeUInt16BE(30000,s.start);
+  })),/unresolved geometry/);
+  assert.throws(()=>guarded(editLocal(all,(b,q)=>{
+    const n=q.nodes.find(n=>n.name==='CYLINDER'),s=field(q,n,'geometric_owner');
+    b.writeUInt16BE(n.index+1,s.start);
+  })),/tube surface ownership/);
+});
+
+test('isomorphic partition reader without the analytic verifier refuses strict tube selection',needsCorpus,()=>{
+  const raw=original('346a04bc'),vm=require('node:vm');
+  const globals={Uint8Array,DataView,SLDPRTModern:S.container.modern,SLDPRTOLE:S.container.ole,
+    SLDPRTXT:S.parasolid.xt,SLDPRTInflate:{inflate:S.inflateZlib,inflateRaw:S.inflateRaw},
+    SLDPRTBlast:S.container.blast,SLDPRTSelect:require('../src/parasolid/select')};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src/parasolid/partition.js'),'utf8'),globals);
+  assert.throws(()=>globals.SLDPRTPartition.readBody(raw,{strictNative:true}),/expected a certified tube/);
+});
+
+test('strict tube notices a GhostPartition directory name without reading its payload',needsCorpus,()=>{
+  const modern=S.container.modern,readDirectory=modern.readDirectory;
+  let read=0;
+  modern.readDirectory=b=>[...readDirectory(b),{name:'Contents/Config-0-GhostPartition',
+    get dataStart(){read++;throw Error('unexpected GhostPartition read');}}];
+  try {
+    assert.throws(()=>S.readBrep(original('346a04bc'),{strictNative:true}),/competing GhostPartition/);
+    assert.equal(S.readBrep(original('f750218b'),{strictNative:true}).sourceProof.faces,6);
+    assert.equal(read,0);
+  } finally {modern.readDirectory=readDirectory;}
+});
