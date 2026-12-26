@@ -9,23 +9,24 @@
  * moDateCodeHistory_c (u32 1, u32 whose low 24 bits are the build date YYYYDDD and whose top
  * byte is 1 on the release that created the file).
  *
- * Release codes are SolidWorks' own (API help, VersionHistory): one per major release, 1000 per
- * year from 2013. A code between two rows is a release we have no row for; it is reported as the
- * row below it with a '+'.
+ * Release codes follow SolidWorks' VersionHistory API table through 2026.
+ * Unlisted positive codes retain their number without a guessed release name.
  */
 (function(root,factory){
   if(typeof module==='object'&&module.exports)module.exports=factory();
   else root.SLDPRTHistory=factory();
 })(typeof self!=='undefined'?self:this,function(){
   'use strict';
-  const ROWS=[[44,'SolidWorks 95'],[822,'SolidWorks 98'],[1500,'SolidWorks 2000'],[1750,'SolidWorks 2001'],[1950,'SolidWorks 2001 Plus'],
-    [2200,'SolidWorks 2003'],[3400,'SolidWorks 2007'],[3800,'SolidWorks 2008'],[4100,'SolidWorks 2009'],[4400,'SolidWorks 2010'],
-    [4700,'SolidWorks 2011'],[5000,'SolidWorks 2012']];
+  const ROWS=[[44,'SolidWorks 95'],[243,'SolidWorks 96'],[483,'SolidWorks 97'],[629,'SolidWorks 97 Plus'],
+    [822,'SolidWorks 98'],[1008,'SolidWorks 98 Plus'],[1137,'SolidWorks 99'],[1500,'SolidWorks 2000'],
+    [1750,'SolidWorks 2001'],[1950,'SolidWorks 2001 Plus'],[2200,'SolidWorks 2003'],[2500,'SolidWorks 2004'],
+    [2800,'SolidWorks 2005'],[3100,'SolidWorks 2006'],[3400,'SolidWorks 2007'],[3800,'SolidWorks 2008'],
+    [4100,'SolidWorks 2009'],[4400,'SolidWorks 2010'],[4700,'SolidWorks 2011'],[5000,'SolidWorks 2012']];
   function release(v){
     if(!Number.isInteger(v)||v<=0)return null;
-    if(v>=6000)return 'SolidWorks '+(2007+Math.floor(v/1000))+(v%1000?'+':'');
-    let r=null;for(const [code,name] of ROWS)if(v>=code)r=v===code?name:name+'+';
-    return r||'before SolidWorks 95';
+    if(v>=6000&&v<=19000&&v%1000===0)return 'SolidWorks '+(2007+v/1000);
+    const row=ROWS.find(([code])=>code===v);
+    return row?row[1]:'Unknown SolidWorks release ('+v+')';
   }
   function parseHistory(b){
     const d=new DataView(b.buffer,b.byteOffset,b.byteLength);let o=0;

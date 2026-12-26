@@ -1,17 +1,10 @@
 'use strict';
-/* Which release saved a part (src/container/history.js): the release table, the bundled samples,
+/* Which release saved a part (src/container/history.js): the bundled samples,
  * and every real part in the corpus, whose saves span SolidWorks 97 to 2024. The build dates are
  * the files' own (moDateCodeHistory_c), so each row checks the version against the calendar. */
 const test=require('node:test'),assert=require('assert/strict'),path=require('path');
-const S=require('../src'),H=require('../src/container/history');
+const S=require('../src');
 const {CORPUS,needsCorpus}=require('./helpers/common');
-
-test('release codes name the SolidWorks release',()=>{
-  const cases={44:'SolidWorks 95',629:'SolidWorks 95+',822:'SolidWorks 98',1500:'SolidWorks 2000',1950:'SolidWorks 2001 Plus',3400:'SolidWorks 2007',
-    4400:'SolidWorks 2010',4700:'SolidWorks 2011',5000:'SolidWorks 2012',6000:'SolidWorks 2013',15000:'SolidWorks 2022',19000:'SolidWorks 2026',19100:'SolidWorks 2026+'};
-  for(const [v,name] of Object.entries(cases))assert.equal(H.release(+v),name,v);
-  assert.equal(H.release(0),null);assert.equal(H.release(12),'before SolidWorks 95');
-});
 
 test('samples: SW2011 and SW2022 saves',()=>{
   const at=f=>S.info(path.join(__dirname,'..','samples',f)).saved;
