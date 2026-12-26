@@ -1,13 +1,14 @@
 /* Which SolidWorks release saved a part. No external dependencies.
  *
- *   saved(names, get) -> {version, release, history:[{version, release, date, created}], error?}
+ *   saved(names, get) -> {version, release, history:[{version, release, date, created, dateCodes}], error?}
  *
  * names are the container's stream names, get(name) returns a stream's bytes. The last-saved
  * version is in the name of the _MO_VERSION_<n> stream (modern: a path prefix, OLE2: an empty
  * stream). The History stream (moVersionHistory_c, EXP-080) lists every release that saved the
  * file: u32 count, then per save u32, u16, u32 unix time, a string, u32 version and a
- * moDateCodeHistory_c (u32 1, u32 whose low 24 bits are the build date YYYYDDD and whose top
- * byte is 1 on the release that created the file).
+ * moDateCodeHistory_c (u32 count, then that many u32 words). Each word's low 24 bits hold
+ * the build date YYYYDDD. dateCodes keeps the words, dates and high bytes in archive order.
+ * date still uses the last word; created checks whether the first word's high byte is 1.
  *
  * Release codes follow SolidWorks' VersionHistory API table through 2026.
  * Unlisted positive codes retain their number without a guessed release name.
@@ -37,10 +38,14 @@
     function string(){let n=u8(),s='';if(n===0xff){if(u16()!==0xfffe)throw Error('History: expected a string at byte '+o);n=u8();need(2*n);for(let i=0;i<n;i++)s+=String.fromCharCode(u16());}else{need(n);for(let i=0;i<n;i++)s+=String.fromCharCode(b[o++]);}return s;}
     object();const n=u32(),out=[];if(n>1000)throw Error('History: '+n+' entries');
     for(let i=0;i<n;i++){
-      // the date codes are a counted list: one per save in every file but plate4 (SW97, two)
+      // plate4 (SW97) has a save with two date codes
       u32();u16();const time=u32(),comment=string(),version=u32();object();const k=u32();if(k>100)throw Error('History: '+k+' date codes');
       const w=[];for(let j=0;j<k;j++)w.push(u32());const code=k?w[k-1]&0xffffff:0;
-      out.push({version,release:release(version),date:code?{year:Math.floor(code/1000),day:code%1000}:null,created:k>0&&(w[0]>>>24)===1,time:time?new Date(time*1000).toISOString():null,comment});
+      const dateCodes=w.map(raw=>{
+        const code=raw&0xffffff;
+        return {raw,highByte:raw>>>24,date:code?{year:Math.floor(code/1000),day:code%1000}:null};
+      });
+      out.push({version,release:release(version),date:code?{year:Math.floor(code/1000),day:code%1000}:null,created:k>0&&(w[0]>>>24)===1,time:time?new Date(time*1000).toISOString():null,comment,dateCodes});
     }
     return out;
   }
