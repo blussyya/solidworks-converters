@@ -59,10 +59,11 @@ const commands={
   if(has(a,'--json')){console.log(JSON.stringify(r,null,2));return r.container==='not a SolidWorks part'?1:0;}
   const L=[];
   L.push(`container   ${r.container}, ${r.bytes} bytes${r.containerError?' — '+r.containerError:''}`);
-  if(r.saved&&r.saved.version){const s=r.saved,c=s.history.find(h=>h.created),d=h=>h.date?` (build ${h.date.year}/${String(h.date.day).padStart(3,'0')})`:'';
+  if(r.saved){const s=r.saved,c=s.history.find(h=>h.created),d=h=>h.date?` (build ${h.date.year}/${String(h.date.day).padStart(3,'0')})`:'';
    const last=s.history.length?s.history[s.history.length-1]:null;
-   L.push(`saved in    ${s.release}, version ${s.version}${last&&last.version===s.version?d(last):''}`);
+   if(s.version)L.push(`saved in    ${s.release}, version ${s.version}${last&&last.version===s.version?d(last):''}`);
    if(c&&c.version!==s.version)L.push(`created in  ${c.release}, version ${c.version}${d(c)}`);
+   if(s.historyWarning)L.push(`            ${s.historyWarning}`);
    if(s.error)L.push(`            History not read: ${s.error}`);}
   if(r.displayListsVersion)L.push(`DisplayLists version ${r.displayListsVersion}`);
   if(r.streams)L.push(`streams     ${r.streams.length}`);
