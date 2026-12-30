@@ -50,3 +50,12 @@ test('info reports a truncated History even without a version marker',()=>{
   const out=saved(['History'],()=>Buffer.from([0]));
   assert.match(infoText(out),/History not read: History truncated/);
 });
+
+
+test('info labels final History row when the version marker is missing or differs',()=>{
+  const unmarked=saved(['History'],()=>history([]));
+  assert.equal(unmarked.version,null);
+  assert.match(infoText(unmarked),/History last SolidWorks 2025, version 18000/);
+  assert.doesNotMatch(infoText(read(18000,[])),/History last/);
+  assert.match(infoText(read(19000,[])),/History last SolidWorks 2025, version 18000/);
+});
